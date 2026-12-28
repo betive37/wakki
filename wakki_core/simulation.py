@@ -94,9 +94,9 @@ class Replay(Value):
 def _respond(hub: Store, job: Job) -> None:
     """Supply deterministic, numbered parts in place of a live model."""
     letter = job.letter
-    parts = (f"수신 {letter.source.message}",)
+    parts = (f"Received {letter.source.message}",)
     if letter.attachments:
-        parts += (f"첨부 {len(letter.attachments)}건",)
+        parts += (f"Attachments: {len(letter.attachments)}",)
     if not hub.answer(Answer(identity=job.identity, parts=parts)):
         raise LookupError(job.identity.call)
 

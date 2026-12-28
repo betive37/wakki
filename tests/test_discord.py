@@ -627,6 +627,7 @@ def test_timeout_warns_only_lead_without_post_delay(
                 assert not workers[0].is_alive()
             now += 5
             hub.collect(inspector)
-            assert [r.content for r in hub.inbox()] == ["not allowed" if on_time else "점검 무응답"]
+            expected = "not allowed" if on_time else "Checker timed out"
+            assert [r.content for r in hub.inbox()] == [expected]
         finally:
             release.set()

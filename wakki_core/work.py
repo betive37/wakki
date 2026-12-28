@@ -525,13 +525,13 @@ class Work(State):
                     ).fetchone()
                 ):
                     return True
-                reason = "빈 답으로 게시 생략" if result.confirmed else result.status
+                reason = "Empty reply; nothing posted" if result.confirmed else result.status
                 self._record(
                     db,
                     Report(
                         work=key.work,
                         event=f"runner:{key.call}",
-                        content=f"{key.model}: {reason}, 실제 모델 {result.models}",
+                        content=f"{key.model}: {reason}, actual models: {result.models}",
                     ),
                 )
             return True

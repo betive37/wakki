@@ -124,7 +124,7 @@ AND NOT EXISTS (SELECT 1 FROM button other WHERE other.part_id=b.part_id
 UPDATE question SET choice=(SELECT code FROM confirmed_choice c WHERE c.part_id=question.part_id);
 INSERT INTO inbox(work_id,event,report)
 SELECT work_id,'choices:'||part_id,json_object('work',work_id,'event','choices:'||part_id,
-       'content',part_id||': 이전 선택이 둘 이상입니다. 근거 글 번호로 지정하세요.')
+       'content',part_id||': Multiple past choices. Specify the supporting message ID.')
 FROM button JOIN part USING(part_id) JOIN route USING(batch_id) JOIN work USING(session_id)
 WHERE clicked_on=posted AND interaction IS NOT NULL
 GROUP BY work_id,part_id HAVING count(*)>1

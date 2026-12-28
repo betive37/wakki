@@ -39,8 +39,8 @@ def external(executable: Path) -> Callable[[Check], str | None]:
                     check=False,
                 )
         except TimeoutError:
-            return "점검 무응답"
-        return f"게시 전 점검 경고: {verdict.returncode}" if verdict.returncode else None
+            return "Checker timed out"
+        return f"Pre-post check warning: exit {verdict.returncode}" if verdict.returncode else None
 
     return lambda check: anyio.run(run, check)
 
@@ -57,7 +57,7 @@ class Inspector:
     def submit(self, check: Check, effects: Effects, eligible: Callable[[], bool]) -> None:
         """Dispatch, never wait. A busy service is reported privately."""
         if self._worker is not None and self._worker.is_alive():
-            self._results.put((check.call, "점검기 사용 중", time()))
+            self._results.put((check.call, "Checker busy", time()))
             return
         loop = asyncio.get_running_loop() if effects.serving else None
         allowed = eligible()
@@ -77,9 +77,9 @@ class Inspector:
         try:
             if loop:
                 allowed = asyncio.run_coroutine_threadsafe(approve(), loop).result(timeout=5)
-            result = self._inspect(check) if allowed else "중단 중 점검 미실행"
+            result = self._inspect(check) if allowed else "Check skipped during shutdown"
         except (OSError, RuntimeError, ValueError):
-            result = "점검 실패"
+            result = "Check failed"
         self._results.put((check.call, result, time()))
 
     def results(self) -> Iterator[tuple[CallId, str | None, float]]:

@@ -111,7 +111,7 @@ class Gate(Database):
                 raise GateStoppedError
         if self._warned_at != _start and now - _start >= self.warning_after:
             self._warned_at = _start
-            _ = sys.stderr.write("리드 경고: gate.db 잠금 해제 대기 중\n")
+            _ = sys.stderr.write("Lead alert: waiting for the gate.db lock\n")
             if self.warn:
                 self.warn()
         super()._wait(_start)

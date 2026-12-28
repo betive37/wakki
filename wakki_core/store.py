@@ -42,7 +42,7 @@ from .inspection import Check, Inspector
 from .state import Scan
 from .work import Policy
 
-_VERSION: Final = 20
+_VERSION: Final = 23
 _FOLDER_VERSION: Final = 14
 _WORKSPACE_VERSION: Final = 15
 _INPUT_VERSION: Final = 16
@@ -56,7 +56,8 @@ _NOTICES: Final = {
     "missing": "Assigned folder unavailable. Restore it to resume this task.",
     "confirmed": "Folder set for this thread.",
 }
-_HELD: Final = TypeAdapter(list[tuple[str, str, str | None, str]])
+_HELD: Final = TypeAdapter(list[tuple[str, str, str]])
+_CORRECTIONS: Final = TypeAdapter(dict[str, str])
 _FILES: Final = TypeAdapter(tuple[Upload, ...])
 _EXPIRY: Final = 5
 _STRINGS: Final = TypeAdapter(list[tuple[str]])
@@ -79,6 +80,14 @@ def _id() -> str:
 
 class OutsideRootsError(ValueError):
     """A directory exists but the configured roots do not cover it."""
+
+
+class InvalidFolderError(ValueError):
+    """A folder needs attention but the ledger can still be opened."""
+
+
+class MissingLaunchDirectoryError(InvalidFolderError):
+    """Only a running service can keep using the saved workspace."""
 
 
 def checked_directory(path: Path, roots: tuple[Path, ...]) -> Path:
@@ -113,6 +122,21 @@ def _body(letter: Letter) -> str | None:
 
 def _bound_input(raw: str) -> str | None:
     return _body(_directive(Letter.model_validate_json(raw))[1])
+
+
+def select_folder(
+    owners: dict[str, Path | None],
+    local: tuple[Path | None, set[str]] | None,
+    default: Path | None,
+) -> tuple[str | None, Path] | None:
+    """Choose among ordered directives. A present but unusable path is not an omission."""
+    first = next(((key, path) for key, path in owners.items() if path is not None), None)
+    if first:
+        return first if local is None or first[1] == local[0] else None
+    if local is not None:
+        folder, corrected = local
+        return (None, folder) if folder is not None and owners.keys() <= corrected else None
+    return (None, default) if not owners and default is not None else None
 
 
 def _pinned(db: sqlite3.Connection, version: int, directory: Path) -> bool:
@@ -172,7 +196,11 @@ def saved_folders(
     else:
         cwd = Path.cwd()
     if not configured and not _pinned(db, version, cwd):
-        return Path.cwd(), []
+        try:
+            return Path.cwd() if version >= _WORKSPACE_VERSION else cwd, []
+        except FileNotFoundError as exc:
+            reason = "Launch directory removed; keeping saved folders."
+            raise MissingLaunchDirectoryError(reason) from exc
     if version < _FOLDER_VERSION:
         rows = db.execute(
             "SELECT room,? FROM work WHERE room NOT IN (SELECT room FROM removed)", (str(cwd),)
@@ -246,7 +274,7 @@ class Store(Agenda):
         with self._write() as db:
             if roots or rooms:
                 _ = db.execute("UPDATE workspace SET pinned=1 WHERE NOT pinned")
-            else:
+            elif db.execute("SELECT 1 FROM workspace WHERE NOT pinned").fetchone():
                 try:
                     cwd = Path.cwd()
                 except FileNotFoundError:
@@ -255,7 +283,7 @@ class Store(Agenda):
                         ("Launch directory removed; keeping saved folders.",),
                     )
                 else:
-                    _ = db.execute("UPDATE workspace SET directory=? WHERE NOT pinned", (str(cwd),))
+                    _ = db.execute("UPDATE workspace SET directory=?", (str(cwd),))
 
     @cached_property
     def default_folder(self) -> Path:
@@ -286,13 +314,25 @@ class Store(Agenda):
             if not db.execute(
                 "SELECT 1 FROM work WHERE room=? AND folder IS NOT NULL", (room,)
             ).fetchone():
+                held = db.execute(
+                    """SELECT request_id,letter FROM standing JOIN folder_hold USING(request_id)
+                       WHERE room=? AND alive""",
+                    (room,),
+                ).fetchall()
+                corrections: dict[str, str] = {}
+                for key, raw in TypeAdapter(list[tuple[str, str]]).validate_python(held):
+                    letter = Letter.model_validate_json(raw)
+                    choice = _directive(letter)[0]
+                    if choice is not None and self._candidate(choice) is None:
+                        corrections[key] = letter.content.partition("\n")[0]
                 _ = db.execute(
-                    """INSERT INTO folder_choice VALUES (?,?)
-                       ON CONFLICT(room) DO UPDATE SET folder=excluded.folder""",
-                    (room, str(folder)),
+                    """INSERT INTO folder_choice(room,folder,corrections) VALUES (?,?,?)
+                       ON CONFLICT(room) DO UPDATE SET
+                       folder=excluded.folder,corrections=excluded.corrections""",
+                    (room, str(folder), _CORRECTIONS.dump_json(corrections).decode()),
                 )
                 _ = db.execute("UPDATE workspace SET pinned=1 WHERE NOT pinned")
-                self._resolve_folder(room, chosen=True)
+                self._resolve_folder(room)
             elif self.folder_for(room) != folder:
                 reason = "Working directory already assigned"
                 raise ValueError(reason)
@@ -329,7 +369,7 @@ class Store(Agenda):
                    FROM request WHERE request_id=?""",
                 (f"folder:{notice}:{key}", _NOTICES[notice], request),
             )
-        _ = self.schedule(
+        _ = self._register_alarm(
             Alarm(
                 key=key,
                 request=RequestId(request),
@@ -346,30 +386,41 @@ class Store(Agenda):
         except ValueError:
             return None
 
-    def _select_folder(
-        self,
-        choices: list[tuple[str, Path | None]],
-        local: Path | None,
-        default: Path,
-        reason: str | None,
-    ) -> tuple[str | None, Path] | None:
-        if reason in ("choice", "default") and local and self._candidate(local) == local:
-            return None, local
-        outside: set[str] = set()
-        for request, choice in choices:
-            try:
-                candidate = self._checked(choice or local or default)
-            except OutsideRootsError:
-                outside.add(request)
-                continue
-            except ValueError:
-                continue
-            if local is None or candidate == local:
-                return request, candidate
-        for request, choice in choices:
-            notice = "choice" if choice else "default"
-            if local and choice:
-                notice = "assigned"
+    def _reservation(
+        self, room: str, letters: dict[str, Letter]
+    ) -> tuple[Path | None, set[str]] | None:
+        row = TypeAdapter(tuple[str, str] | None).validate_python(
+            self._db.execute(
+                "SELECT folder,corrections FROM folder_choice WHERE room=?", (room,)
+            ).fetchone()
+        )
+        if row is None:
+            return None
+        folder = Path(row[0])
+        saved = _CORRECTIONS.validate_json(row[1])
+        covered = {
+            key
+            for key, letter in letters.items()
+            if saved.get(key) == letter.content.partition("\n")[0]
+        }
+        return folder if self._candidate(folder) == folder else None, covered
+
+    def _checked_choice(self, key: str, path: Path, outside: set[str]) -> Path | None:
+        try:
+            return self._checked(path)
+        except OutsideRootsError:
+            outside.add(key)
+        except ValueError:
+            return None
+        return None
+
+    def _hold_choices(
+        self, choices: dict[str, Path], first: str, outside: set[str], *, reserved: bool
+    ) -> None:
+        for request in choices or (first,):
+            notice = "assigned" if reserved else "choice"
+            if not choices:
+                notice = "default"
             if request in outside:
                 notice = "outside"
             if self._db.execute(
@@ -378,15 +429,13 @@ class Store(Agenda):
                 (request, notice),
             ).rowcount:
                 self._folder_notice(request, notice)
-        return None
 
-    def _resolve_folder(self, room: str, *, chosen: bool = False) -> None:
+    def _resolve_folder(self, room: str) -> None:
         """Interpret commands once, in the transaction that fixes the directory."""
         rows = _HELD.validate_python(
             self._db.execute(
-                """SELECT r.request_id,r.letter,h.notice,coalesce(w.parent,w.room)
+                """SELECT r.request_id,r.letter,coalesce(w.parent,w.room)
                    FROM runnable r JOIN work w USING(session_id)
-                   LEFT JOIN folder_hold h USING(request_id)
                    JOIN boundary b ON (b.service,b.space,b.room)=(r.service,r.space,r.room)
                    WHERE r.room=? AND b.started IS NULL AND w.folder IS NULL
                    ORDER BY length(r.message),r.message""",
@@ -395,16 +444,23 @@ class Store(Agenda):
         )
         if not rows:
             return
-        requests = [(key, *_directive(Letter.model_validate_json(raw))) for key, raw, *_ in rows]
-        first, _, reason, parent = rows[0]
-        local = self.folder_for(room)
-        default = (self.room_folders or {}).get(parent, self.default_folder)
-        choices = [(key, path) for key, path, _ in requests if key == first or path is not None]
-        selection = self._select_folder(choices, local, default, "choice" if chosen else reason)
+        letters = {key: Letter.model_validate_json(raw) for key, raw, _ in rows}
+        requests = [(key, *_directive(letter)) for key, letter in letters.items()]
+        local = self._reservation(room, letters)
+        choices = {key: path for key, path, _ in requests if path is not None}
+        first, _, parent = rows[0]
+        outside: set[str] = set()
+        checked = {key: self._checked_choice(key, path, outside) for key, path in choices.items()}
+        fallback = None
+        if not choices and local is None:
+            default = (self.room_folders or {}).get(parent, self.default_folder)
+            fallback = self._checked_choice(first, default, outside)
+        selection = select_folder(checked, local, fallback)
         if selection is None:
+            self._hold_choices(choices, first, outside, reserved=local is not None)
             return
         selected, folder = selection
-        if local or any(choice is not None for _, choice in choices):
+        if local or choices:
             _ = self._db.execute("UPDATE workspace SET pinned=1 WHERE NOT pinned")
         _ = self._db.execute(
             "UPDATE work SET folder=? WHERE room=? AND folder IS NULL", (str(folder), room)
@@ -487,7 +543,7 @@ class Store(Agenda):
         """Record a distinct lock episode without cancelling the writer's transaction."""
         with self._write() as db:
             _ = db.execute(
-                "INSERT INTO warning VALUES (?,?)", (f"gate:{_id()}", "gate.db 잠금 해제 대기 중")
+                "INSERT INTO warning VALUES (?,?)", (f"gate:{_id()}", "Waiting for gate.db lock")
             )
 
     def fault(self, key: str, kind: str, *, hold: bool = False) -> None:
@@ -496,7 +552,7 @@ class Store(Agenda):
         with self._write() as db:
             _ = db.execute(
                 "INSERT INTO warning VALUES (?,?) ON CONFLICT DO NOTHING",
-                (f"fault:{key}", f"{key}: {kind} — 처리 확인 필요"),
+                (f"fault:{key}", f"{key}: {kind} — check processing status"),
             )
             if hold and key.startswith("post:"):
                 _ = db.execute(
@@ -905,7 +961,7 @@ class Store(Agenda):
                     Check(call, self._parts(call)), self.effects, partial(self._inspectable, call)
                 )
             except RuntimeError:
-                self._finish_check(call, "점검 시작 실패")
+                self._finish_check(call, "Could not start the check")
 
     def _inspectable(self, call: CallId) -> bool:
         return (
@@ -940,7 +996,7 @@ class Store(Agenda):
             "SELECT batch_id FROM inspection WHERE deadline<=? AND finished=0", (time(),)
         ).fetchall()
         for (call,) in _STRINGS.validate_python(rows):
-            self._finish_check(CallId(call), "점검 무응답")
+            self._finish_check(CallId(call), "Checker timed out")
 
     def _confirm(self, post: Post, receipt: Receipt) -> None:
         if receipt.post != post:
@@ -1090,9 +1146,9 @@ class Store(Agenda):
         self.effects.guard(partial(self._pending, post.part))
         key = post.source
         origin = post.reply_to or post.part
-        where = f"{key.service}:{key.space}/{key.room}/{origin} 조각 {post.position + 1}"
+        where = f"{key.service}:{key.space}/{key.room}/{origin} part {post.position + 1}"
         unknown = Report(
-            work=work, event=f"unknown:{post.part}", content=f"게시 여부 확인 필요: {where}"
+            work=work, event=f"unknown:{post.part}", content=f"Check delivery: {where}"
         )
         try:
             try:
@@ -1100,7 +1156,7 @@ class Store(Agenda):
             except (ConnectionError, TimeoutError):
                 receipt = None if started else self._lost(sink, post)
         except RefusedError:
-            notice = Report(work=work, event=f"refused:{post.part}", content=f"게시 거부: {where}")
+            notice = Report(work=work, event=f"refused:{post.part}", content=f"Rejected: {where}")
             with self._write() as db:
                 _ = db.execute(
                     "UPDATE part SET held=1 WHERE part_id=? AND posted IS NULL",
@@ -1122,7 +1178,7 @@ class Store(Agenda):
                     Report(
                         work=work,
                         event=f"deferred:{post.part}",
-                        content=f"게시 재시도 대기: {where}",
+                        content=f"Waiting to retry post: {where}",
                     ),
                 )
             return False

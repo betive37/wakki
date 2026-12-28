@@ -12,13 +12,43 @@ from wakki_core.domain import Answer, Quotation
 from wakki_core.engine import Engine
 from wakki_core.intake import Intake
 from wakki_core.state import Room
-from wakki_core.store import ledger
+from wakki_core.store import ledger, select_folder
 from wakki_core.transport import Channels
 
 from .peer import BOT, REF, ROOT, THREAD, Network, row
 from .test_discord import ACCESS, ROOM
 from .test_engine import EXE, PRIMARY, SECONDARY, launch, letter
 from .traffic import FIRST, GUILD
+
+
+def _expected(
+    directives: tuple[str, ...], local: str, seen: tuple[bool, ...], default: str
+) -> tuple[str | None, Path] | None:
+    valid = ("a", "b")
+    for i, choice in enumerate(directives):
+        if choice in valid:
+            if local and local != choice:
+                return None
+            return str(i), Path(choice)
+    if any(directives):
+        if not all(covered or not choice for choice, covered in zip(directives, seen, strict=True)):
+            return None
+        return (None, Path(local)) if local in valid else None
+    fallback = local or default
+    return (None, Path(fallback)) if fallback in valid else None
+
+
+def test_folder_selection_table() -> None:
+    paths = {"": None, "missing": None, "outside": None, "a": Path("a"), "b": Path("b")}
+    for directives, local, seen, default in product(
+        product(paths, repeat=3), paths, product((False, True), repeat=3), ("a", "b", "missing")
+    ):
+        owners = {str(i): paths[v] for i, v in enumerate(directives) if v}
+        covered = {str(i) for i, value in enumerate(seen) if value}
+        reservation = (paths[local], covered) if local else None
+        assert select_folder(owners, reservation, paths[default]) == _expected(
+            directives, local, seen, default
+        )
 
 
 def test_choices(tmp_path: Path) -> None:

@@ -227,6 +227,20 @@ def _submit(db: sqlite3.Connection, number: str, action: str, payload: str) -> s
         return rejection
 
 
+def _decision_view(receipt: str) -> str:
+    """Normalize a previous writer's uncollected view, never the owner's question text."""
+    view = _BODY.validate_json(receipt)
+    rows = view.get("result")
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict):
+                if row.get("status") == "열림":
+                    row["status"] = "open"
+                elif row.get("status") == "확인 중":
+                    row["status"] = "checking"
+    return _BODY.dump_json(view).decode()
+
+
 def enqueue(root: Path, number: str, action: str, raw: str, *, wait: float = 0) -> str:
     """Submit or retrieve the same request. CLI clients cannot write the work ledger."""
     payload = json.dumps(
@@ -267,6 +281,8 @@ def enqueue(root: Path, number: str, action: str, raw: str, *, wait: float = 0) 
                     "UPDATE operator_request SET result='' WHERE number=? AND result=?",
                     (number, result),
                 )
+            if action == "decisions":
+                return _decision_view(result)
         return result or json.dumps({"number": number, "state": "pending"})
 
 

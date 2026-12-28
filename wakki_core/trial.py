@@ -120,18 +120,18 @@ class Trial:
 
     def accept(self, envelope: Envelope) -> str | None:
         """Publish to the lead mailbox once; an unavailable mailbox never acknowledges."""
+        return self._mail(envelope.number, envelope.model_dump_json())
+
+    def _mail(self, number: str, body: str) -> str | None:
         try:
             with self.control as db:
-                cur = db.execute(
-                    """INSERT INTO mailbox VALUES (?,?) ON CONFLICT(number)
-                    DO UPDATE SET body=excluded.body WHERE body=excluded.body""",
-                    (envelope.number, envelope.model_dump_json()),
+                _ = db.execute(
+                    "INSERT INTO mailbox VALUES (?,?) ON CONFLICT(number) DO NOTHING",
+                    (number, body),
                 )
-                if not cur.rowcount:
-                    raise FileExistsError(envelope.number)
         except sqlite3.OperationalError:
             return None
-        return envelope.number
+        return number
 
     def feed(self, batch: Replay) -> None:
         """Capture owner history outside either generation, even during a pause."""
@@ -177,7 +177,7 @@ class Trial:
         old: Old = "stopped" if activating else "active"
         new: New = "active" if activating else "absent"
         if self._decision(path, old, new) not in ("keep", "keep_new"):
-            self._set(phase if activating else "blocked", "외부 효과 확인 전 발송 차단")
+            self._set(phase if activating else "blocked", "Sending blocked pending verification")
             raise FencedError(side)
         with ledger(path, policy=policy) as hub:
             if isinstance(self._endpoint, FakeDiscord):
@@ -229,8 +229,8 @@ class Trial:
             data, _ = await child.communicate()
             if child.returncode == 0:
                 return None
-            detail = f" (세션 {UUID(data.decode('ascii')).hex})" if data else ""
-            return f"사본 대조 실패: 기존 판으로 복귀{detail}"
+            detail = f" (session {UUID(data.decode('ascii')).hex})" if data else ""
+            return f"Copy verification failed: restored the previous version{detail}"
         finally:
             if child.returncode is None:
                 with suppress(ProcessLookupError):
@@ -263,7 +263,7 @@ class Trial:
         action = self._decision(path, "fenced", "absent")
         if action != "restore":
             phase = "open" if action == "wait" else "blocked"
-            self._set(phase, "외부 효과 또는 실행 중 자식 확인 필요")
+            self._set(phase, "Check external actions or running child processes")
             return side if action == "wait" else None
         self._set("copying")
         # Waiting for the gate is not time spent copying a generation.
@@ -285,13 +285,13 @@ class Trial:
                 if monotonic() >= deadline:
                     raise TimeoutError
         except (OSError, sqlite3.Error, ValueError):
-            self._abandon(target, "전환 실패 또는 상한 도달: 기존 판으로 복귀")
+            self._abandon(target, "Transfer failed or timed out: restored the previous version")
             return side
         except asyncio.CancelledError:
-            self._abandon(target, "전환 중단: 발송 전 기존 판으로 복귀")
+            self._abandon(target, "Transfer stopped: restored the previous version before sending")
             raise
         if self._decision(target, "fenced", "ready") != "activate" or monotonic() >= deadline:
-            self._abandon(target, "최종 사본 대조 실패·시간 초과: 기존 판으로 복귀")
+            self._abandon(target, "Final copy check failed or timed out: restored previous version")
             return side
         return self._promote(path, target, next_side, activate=activate)
 
@@ -300,7 +300,7 @@ class Trial:
         with self.control as db:
             _ = db.execute("BEGIN EXCLUSIVE")
             if self.stopping:
-                self._abandon(target, "종료 중 전환 취소: 기존 판 유지")
+                self._abandon(target, "Shutdown cancelled the transfer: kept the previous version")
                 return opposite(next_side)
             _ = db.execute("DELETE FROM change WHERE generation=?", (path.name,))
             _ = db.execute("INSERT INTO retired VALUES (?)", (path.name,))
@@ -320,13 +320,13 @@ class Trial:
                 _ = db.execute("UPDATE grant SET side=?,phase='open'", (opposite(side),))
                 _ = db.execute(
                     "INSERT INTO notice SELECT generation,? FROM grant",
-                    ("새 판 미발송 확인: 최신 원장으로 기존 판 복귀",),
+                    ("No new sends: restored the previous version with the latest ledger",),
                 )
             return
         if action in ("wait", "check"):
-            self._set("activating", "기동 중단: 자식 종료·대조 후 재확인")
+            self._set("activating", "Startup interrupted: verify child exit and reconcile")
         else:
-            self._set("incident", "새 판 기동 중단: 발송 이력 확인 필요")
+            self._set("incident", "New version startup interrupted: check delivery history")
 
     def interrupted(self) -> None:
         """Recover only before an activation whose source was already reconciled."""
@@ -337,9 +337,9 @@ class Trial:
         if phase in ("copying", "checking", "blocked"):
             new: New = "copying" if phase == "copying" else "absent"
             if self._decision(path, "fenced", new) == "restore":
-                self._set("open", "전환 중단: 발송 전 기존 판으로 복귀")
+                self._set("open", "Transfer stopped: restored the previous version before sending")
             else:
-                self._set("blocked", "대조 중단: 발송 확인 필요")
+                self._set("blocked", "Reconciliation interrupted: verify delivery")
         elif phase == "activating":
             self.uncertain()
 
@@ -381,21 +381,12 @@ class Trial:
     def reject_transfer(self) -> None:
         """Keep the current generation serving when a child cannot be retired."""
         self._consume()
-        self._set(self.current()[2], "자식 종료 미확인: 전환 취소")
+        self._set(self.current()[2], "Child exit unconfirmed: transfer cancelled")
 
     def notify(self, hub: Store) -> None:
         """Persist private warnings and alarms under their own stable delivery numbers."""
         for number, body in hub.private_pending():
-            try:
-                with self.control as db:
-                    _ = db.execute(
-                        "INSERT INTO mailbox VALUES (?,?) ON CONFLICT DO NOTHING", (number, body)
-                    )
-                    if db.execute(
-                        "SELECT body FROM mailbox WHERE number=?", (number,)
-                    ).fetchone() != (body,):
-                        raise FileExistsError(number)
-            except sqlite3.OperationalError:
+            if self._mail(number, body) is None:
                 return
             hub.ack_private(number)
 

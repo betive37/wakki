@@ -264,6 +264,50 @@ def test_undelivered_alert_once(tmp_path: Path) -> None:
         assert hub.deliver(RoomPeer()) == 1
 
 
+def test_replay_private_events_from_v20(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    package = Path(__file__).parents[1] / "wakki_core"
+    old = {
+        "undelivered:b": "r/b: 미전달",
+        "deferred:p": "게시 재시도 대기: discord:111/222/p 조각 1",
+        "unknown:p": "게시 여부 확인 필요: discord:111/222/p 조각 1",
+        "refused:p": "게시 거부: discord:111/222/p 조각 1",
+        "edit:e": "e: 게시 수정 확인 필요",
+        "remote:unconfirmed:t": "r/t: 원격 종료 미확인",
+        "remote:not-started:u": "r/u: 원격 실행 전 시작 실패",
+        "remote:exit:v": "r/v: 종료 코드 7",
+        "check:c": "점검 무응답",
+        "alarm:a": "r/a/0: 알림",
+        "late:a": "a: 연결 끊김 중 약속 기한 경과",
+    }
+    work = WorkId("w")
+    saved = [Report(work=work, event=k, content=v) for k, v in old.items()]
+    with closing(sqlite3.connect(path)) as db, db:
+        db.create_function("initial_policy", 0, lambda: '{"manual":true}')
+        db.create_function("initial_folder", 0, lambda: str(tmp_path))
+        db.create_function("had_folders", 0, lambda: 0)
+        db.create_function("bound_input", 1, str)
+        for script in ("schema.sql", *(f"v{i}.sql" for i in range(2, 21))):
+            _ = db.executescript((package / script).read_text(encoding="utf-8"))
+        _ = db.execute(
+            """INSERT INTO work(work_id,session_id,service,space,room,conversation)
+               VALUES ('w','s','discord','111','222','222')"""
+        )
+        _ = db.executemany(
+            "INSERT INTO inbox VALUES (?,?,?)",
+            [(work, r.event, r.model_dump_json()) for r in saved],
+        )
+    for text, expected in (("Updated wording", len(saved)), ("Another translation", 0)):
+        with ledger(path) as hub:
+            for report in saved:
+                hub.report(report.model_copy(update={"content": text}))
+            assert list(hub.inbox()) == saved
+            pending = list(hub.private_pending())
+            assert len(pending) == expected
+            for number, _body in pending:
+                hub.ack_private(number)
+
+
 def test_remote_result_attached_once(tmp_path: Path) -> None:
     with ledger(tmp_path / "ledger") as hub:
         job = submit(hub, RoomPeer(), original(DUE - 20))
@@ -393,7 +437,7 @@ def test_cancel_interrupted_occurrence_and_monitor_refusal(tmp_path: Path) -> No
             _ = hub.deliver(Interrupted())
         assert hub.cancel(item.key) == {
             "cancelled": True,
-            "notice": "이번 것은 이미 나갔을 수 있음",
+            "notice": "This reminder may already have been sent.",
         }
         _ = hub.deliver(sink)
         assert len(sink.sent) == 1

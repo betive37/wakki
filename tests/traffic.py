@@ -84,9 +84,9 @@ def measure(directory: Path, count: int) -> Counts:
     wanted: Counter[PartKey] = Counter()
     for i in range(count):
         address = (GUILD, ROOMS[i % len(ROOMS)], str(FIRST + i))
-        wanted[(*address, 0, f"수신 {FIRST + i}")] += 1
+        wanted[(*address, 0, f"Received {FIRST + i}")] += 1
         if i % 31 == 0:
-            wanted[(*address, 1, "첨부 1건")] += 1
+            wanted[(*address, 1, "Attachments: 1")] += 1
     actual: Counter[PartKey] = Counter()
     seen: Counter[tuple[str, str, str]] = Counter()
     wanted_by_room: dict[str, list[tuple[str, int]]] = {}

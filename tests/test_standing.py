@@ -56,7 +56,7 @@ def test_every_effect_reads_the_same_room_and_original(
         # A posted answer remains correctable after its original is gone.
         assert hub.reachable(answered.part) == (not scanning)
         assert [d.status for d in hub.decisions()] == (
-            [] if deleted else ["확인 중" if scanning else "열림"]
+            [] if deleted else ["checking" if scanning else "open"]
         )
         grounds = hub.grounds(answered.part, proof.source)
         if deleted:
@@ -85,7 +85,7 @@ def test_unconfirmed_evidence_room_and_deleted_evidence(tmp_path: Path) -> None:
         hub.finish(scan, "0")
         hub.stop(proof.source)
         assert not hub.resolve(part, proof.source, by="lead")
-        assert [d.status for d in hub.decisions()] == ["열림"]
+        assert [d.status for d in hub.decisions()] == ["open"]
         later = original(DUE + 1, room="444")
         assert hub.grounds(part, later.source) == ()
 
@@ -122,7 +122,7 @@ def test_conflicting_receipts_in_one_response_hold_the_publication(tmp_path: Pat
         _, work, posts = _alarm(hub, RoomPeer(), "알림")
         assert hub.sendable(posts[0])
         _ = hub.deliver(Twice())
-        assert any("충돌" in text for _, text in hub.warnings())
+        assert any("conflicting message IDs" in text for _, text in hub.warnings())
         assert not hub.publishable(posts[0])
         assert not hub.release(work, posts[0].part)
 

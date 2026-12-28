@@ -29,7 +29,13 @@ from .inspection import Inspector, external
 from .intake import Intake
 from .operator import Operator
 from .reporting import Handler
-from .store import Store, checked_directory, saved_folders
+from .store import (
+    InvalidFolderError,
+    MissingLaunchDirectoryError,
+    Store,
+    checked_directory,
+    saved_folders,
+)
 from .transport import Channels
 from .trial import FencedError, Trial, trial
 from .work import Policy, RoomProfile
@@ -39,6 +45,7 @@ GRACE = 120.0
 _BATCH: Final = 64
 _HOLD: Final = 4
 _CONTENTION: Final = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+_NO_DIRECTORY: Final = "Launch directory removed; start from an existing directory."
 
 
 class Settings(BaseModel):
@@ -122,7 +129,10 @@ class Settings(BaseModel):
         """Check every configured profile file and effective channel directory offline."""
         if any(not p.is_file() or not os.access(p, os.R_OK) for p in self.profile_configs.values()):
             raise ValueError
-        self.check_folders()
+        try:
+            self.check_folders()
+        except (FileNotFoundError, MissingLaunchDirectoryError) as exc:
+            raise InvalidFolderError(_NO_DIRECTORY) from exc
 
     def check_folders(self) -> None:
         """Diagnose every unusable binding, not just the defaults for new rooms."""
@@ -144,10 +154,6 @@ class Settings(BaseModel):
             errors.append("Folder root missing or inaccessible")
         if errors:
             raise InvalidFolderError("\n".join(dict.fromkeys(errors)))
-
-
-class InvalidFolderError(ValueError):
-    """The effective default cannot be used by the active workspace."""
 
 
 class _Identity(BaseModel):
@@ -388,6 +394,8 @@ async def serve(settings: Settings, credential: str, stop: asyncio.Event) -> Non
         raise ValueError
     try:
         settings.check_folders()
+    except FileNotFoundError:
+        sys.exit(_NO_DIRECTORY)
     except InvalidFolderError as exc:
         _ = sys.stderr.write(f"{exc}\n")
     client = httpx2.AsyncClient(

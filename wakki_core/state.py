@@ -202,7 +202,7 @@ class State:
         with self._write() as db:
             _ = db.execute(
                 """INSERT INTO warning SELECT ticket,
-                   service||':'||space||':'||room||' 이력 확인 필요: '||cursor
+                   service||':'||space||':'||room||' check history from '||cursor
                    FROM boundary WHERE started<=? OR ticket=? ON CONFLICT(ticket) DO NOTHING""",
                 (time() - _ALERT_SECONDS, failed.ticket if failed else None),
             )
@@ -243,7 +243,7 @@ class State:
             )
             _ = db.execute(
                 """INSERT INTO warning VALUES (?,?) ON CONFLICT DO NOTHING""",
-                (f"removed:{room.keys}", f"{room.space}/{room.room}: 스레드 삭제, 답 보관"),
+                (f"removed:{room.keys}", f"{room.space}/{room.room}: thread deleted, reply saved"),
             )
 
     def unfinished(self, room: Room) -> Iterator[Letter]:
@@ -360,7 +360,7 @@ class State:
                     Report(
                         work=WorkId(work),
                         event=f"edit:{request}:{uuid4().hex}",
-                        content=f"{key.room}/{key.message}: 실행 시작 뒤 수정, 실행 입력은 유지",
+                        content=f"{key.room}/{key.message}: edited after start; kept original",
                     ),
                 )
             return True
@@ -433,11 +433,8 @@ class State:
 
     @staticmethod
     def _record(db: sqlite3.Connection, report: Report) -> None:
-        inserted = db.execute(
-            """INSERT INTO inbox VALUES (?,?,?)
-               ON CONFLICT(work_id,event) DO UPDATE SET report=excluded.report
-               WHERE inbox.report=excluded.report""",
+        """A replay may describe the same event in different words."""
+        _ = db.execute(
+            "INSERT INTO inbox VALUES (?,?,?) ON CONFLICT(work_id,event) DO NOTHING",
             (report.work, report.event, report.model_dump_json()),
         )
-        if not inserted.rowcount:
-            raise FileExistsError(report.event)

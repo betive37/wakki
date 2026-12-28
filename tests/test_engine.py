@@ -131,8 +131,15 @@ async def test_disconnect_continues_only_once(
         assert a["request"] == b["request"] == request
         assert a["call"] != b["call"]
         assert b["previous"] == a["call"] == first.identity.call
-        assert "남은 것만" in b["instruction"]
-        assert set(b) == {"request", "call", "previous", "instruction", "workspaceInfo"}
+        assert "resume only the unfinished work" in b["instruction"]
+        assert set(b) == {
+            "request",
+            "call",
+            "previous",
+            "instruction",
+            "workspaceInfo",
+            "replyLanguage",
+        }
         assert b["workspaceInfo"] == a["workspaceInfo"]
         assert str(hub.default_folder) in b["workspaceInfo"]
         assert a["instruction"] not in b.values()
@@ -170,7 +177,7 @@ async def test_recovery_after_real_process_exit(tmp_path: Path) -> None:
         assert continuation["previous"] == key.call
         assert continuation["request"] == key.request
         assert continuation["referenceOnly"] == job.letter.model_dump_json()
-        assert "남은 것만" in continuation["instruction"]
+        assert "resume only the unfinished work" in continuation["instruction"]
         assert hub.claim() is None
 
 

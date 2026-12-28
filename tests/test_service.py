@@ -242,10 +242,19 @@ def test_one_operator_resumption_with_private_receipt(
             assert hub.fire(124) == 1
             pending = list(hub.private_pending())
             assert len(pending) == 2
+            number, body = pending[0]
+            with gate.control as db:
+                _ = db.execute(
+                    "INSERT INTO mailbox VALUES (?,json_set(?,'$.content','Earlier wording'))",
+                    (number, body),
+                )
             gate.notify(hub)
             assert not list(hub.private_pending())
             gate.notify(hub)
             assert gate.control.execute("SELECT count(*) FROM mailbox").fetchone() == (2,)
+            assert gate.control.execute(
+                "SELECT body->>'$.content' FROM mailbox WHERE number=?", (number,)
+            ).fetchone() == ("Earlier wording",)
             assert not list(gate.receiver.history())
             for _ in range(2):
                 service.command(["resume", str(tmp_path / "wakki.toml"), job.identity.call])

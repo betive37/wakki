@@ -256,7 +256,11 @@ class Harness:
         async with asyncio.timeout(16):
             while True:
                 notices = str(await self.ask("alerts"))
-                if "unknown:" in notices and "정착 미확인" in notices and len(self.peer.reads) >= 2:
+                if (
+                    "unknown:" in notices
+                    and "settlement unconfirmed" in notices
+                    and len(self.peer.reads) >= 2
+                ):
                     break
         assert len(self.peer.reads) > 1
         assert self.peer.reads[1] - self.peer.reads[0] >= 1.9
@@ -320,7 +324,7 @@ class Harness:
         listed = str(await self.ask("decisions"))
         assert (posted in listed) == waiting
         if self.state == "offline":
-            assert "확인 중" in listed
+            assert "checking" in listed
         self.proof[8] = f"posted={posted} evidence={FOLLOW}; waiting={waiting}"
         assert (
             await self.ask(
@@ -369,9 +373,9 @@ class Harness:
         assert visible == int(view.online and not view.draining)
         self.proof[9] += f"; public before reconnect/transfer={visible}"
         if not view.online:
-            assert "due: 연결 끊김 중 약속 기한 경과" in alerts
+            assert "due: deadline passed while offline" in alerts
             async with asyncio.timeout(35):
-                while f"discord:{GUILD}:{ROOT} 이력 확인 필요" not in alerts:
+                while f"discord:{GUILD}:{ROOT} check history from" not in alerts:
                     alerts = str(await self.ask("alerts"))
             self.proof[5] += "; 30s gap alert while offline"
         target = {
@@ -495,9 +499,9 @@ class Harness:
         peer = self.peer
         alerts = str(await self.ask("alerts"))
         if self.state == "offline":
-            assert "due: 연결 끊김 중 약속 기한 경과" in alerts
+            assert "due: deadline passed while offline" in alerts
             self.proof[7] += "; late retained"
-        assert "점검 경고" in alerts
+        assert "check warning" in alerts
         self.proof[10] = "inspector exit=7; warning private, published"
         assert sum(p["content"] == "deadline" for p in peer.net.sent) == 1
         assert not any("private-check" in str(p) or "only-lead" in str(p) for p in peer.net.sent)
@@ -611,7 +615,7 @@ class Harness:
             async with self.running():
                 view = await self.view()
                 assert view.side == "blue"
-                assert "기존 판 복귀" in str(await self.ask("alerts"))
+                assert "restored the previous version" in str(await self.ask("alerts"))
                 assert await self.ask("transfer", number="once", side="blue") is True
                 assert (await self.view()).side == "blue"
                 await self.emit(ROOT, NEW)

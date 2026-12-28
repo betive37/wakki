@@ -41,7 +41,7 @@ class Decision(Value):
     work: WorkId
     question: Text
     posted: Text
-    status: Literal["열림", "확인 중"]
+    status: Literal["open", "checking"]
 
 
 class Agenda(Work):
@@ -59,7 +59,7 @@ class Agenda(Work):
             _ = db.execute("DELETE FROM runner_alert WHERE call_id=?", (call,))
 
     def schedule(self, item: Alarm) -> bool:
-        """Re-delivery cannot replace a registration, including a closed one."""
+        """Reject reuse of an externally supplied key for a different registration."""
         with self._write() as db:
             saved = db.execute("SELECT spec FROM alarm WHERE alarm_id=?", (item.key,)).fetchall()
             if saved:
@@ -67,13 +67,18 @@ class Agenda(Work):
                 if Alarm.model_validate_json(raw) != item:
                     raise FileExistsError(item.key)
                 return False
-            if not fragments(item.note):
-                raise ValueError(item.key)
-            _ = db.execute(
-                "INSERT INTO alarm(alarm_id,request_id,spec) VALUES (?,?,?)",
+            return self._register_alarm(item)
+
+    def _register_alarm(self, item: Alarm) -> bool:
+        if not fragments(item.note):
+            raise ValueError(item.key)
+        return bool(
+            self._db.execute(
+                """INSERT INTO alarm(alarm_id,request_id,spec) VALUES (?,?,?)
+                   ON CONFLICT(alarm_id) DO NOTHING""",
                 (item.key, item.request, item.model_dump_json()),
-            )
-            return True
+            ).rowcount
+        )
 
     def cancel(self, key: str) -> bool | dict[str, bool | str]:
         """Stop later cycles without retracting an already issued occurrence."""
@@ -96,7 +101,7 @@ class Agenda(Work):
                 return False
             _ = db.execute("UPDATE alarm SET cancelled=1 WHERE alarm_id=?", (key,))
             if issued:
-                return {"cancelled": True, "notice": "이번 것은 이미 나갔을 수 있음"}
+                return {"cancelled": True, "notice": "This reminder may already have been sent."}
             return True
 
     def fulfill(self, key: str, proof: Address) -> bool:
@@ -147,7 +152,7 @@ class Agenda(Work):
             _ = db.execute(
                 """INSERT INTO inbox
                 SELECT work_id,'late:'||alarm_id,json_object('work',work_id,
-                  'event','late:'||alarm_id,'content',alarm_id||': 연결 끊김 중 약속 기한 경과')
+                  'event','late:'||alarm_id,'content',alarm_id||': deadline passed while offline')
                 FROM alarm a JOIN request USING(request_id) JOIN work USING(session_id)
                 WHERE NOT cancelled AND fulfilled_by IS NULL AND due<=?
                   AND spec->>'$.kind'='promise' AND destination='room'
@@ -231,7 +236,7 @@ class Agenda(Work):
                 work=WorkId(work),
                 question=text,
                 posted=posted,
-                status="열림" if checked else "확인 중",
+                status="open" if checked else "checking",
             )
 
     def grounds(self, part: PartId, proof: Address) -> tuple[Address, ...] | None:
@@ -330,7 +335,7 @@ class Agenda(Work):
                     Report(
                         work=WorkId(work),
                         event=f"undelivered:{batch}",
-                        content=f"{request}/{batch}: 미전달",
+                        content=f"{request}/{batch}: not delivered",
                     ),
                 )
 
@@ -357,7 +362,7 @@ class Agenda(Work):
     def failed_remote(self, ticket: Ticket) -> None:
         """Only the launcher's own negative receipt can prove non-execution."""
         with self._write():
-            self._remote_report(ticket.key, "원격 실행 전 시작 실패", event="not-started")
+            self._remote_report(ticket.key, "Remote job failed to start", event="not-started")
 
     def remote_exit(self, ticket: Ticket) -> int | None:
         """Unconfirmed exit is never success."""
@@ -376,7 +381,7 @@ class Agenda(Work):
             if previous is not None and previous != code:
                 raise FileExistsError(ticket.key)
             _ = db.execute("UPDATE remote SET exit_code=? WHERE ticket=?", (code, ticket.key))
-            self._remote_report(ticket.key, f"종료 코드 {code}", event="exit")
+            self._remote_report(ticket.key, f"Exit code {code}", event="exit")
 
     def _remote_report(self, key: str, text: str, *, event: str) -> None:
         rows = self._db.execute(
@@ -400,4 +405,4 @@ class Agenda(Work):
                 (key, key),
             ).fetchall()
             for (ticket,) in TypeAdapter(list[tuple[str]]).validate_python(rows):
-                self._remote_report(ticket, "원격 종료 미확인", event="unconfirmed")
+                self._remote_report(ticket, "Remote exit unconfirmed", event="unconfirmed")

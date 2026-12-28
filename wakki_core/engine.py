@@ -79,11 +79,11 @@ class Engine:
         self._opening: Final[dict[CallId, str]] = {}
         self._samples: Final = dict[str, asyncio.Task[Availability | None]]()
 
-    def _warn(self, job: Job, reason: str, *, held: bool = True) -> None:
+    def _warn(self, job: Job, event: str, reason: str, *, held: bool = True) -> None:
         key = job.identity
         report = Report(
             work=key.work,
-            event=f"run:{key.call}:{reason}",
+            event=f"run:{key.call}:{event}",
             content=f"{key.request}/{key.call}: {reason}",
         )
         if held:
@@ -109,7 +109,11 @@ class Engine:
                 if not self.hub.effects.admit():
                     # Leave the captured 429 pending for recovery, not a failed usage result.
                     raise PausedError
-                response = await anyio.run_process(args, stderr=DEVNULL, check=False)
+                try:
+                    cwd = Path.cwd()
+                except FileNotFoundError:
+                    cwd = self.root
+                response = await anyio.run_process(args, cwd=cwd, stderr=DEVNULL, check=False)
             if response.returncode == 0:
                 return Usage.model_validate_json(response.stdout).sample(model)
         except (OSError, TimeoutError, ValidationError):
@@ -150,7 +154,9 @@ class Engine:
     def _retry(self, job: Job) -> None:
         failures = self.hub.opening_failed(job.identity.call, time())
         if failures == _START_LIMIT:
-            self._warn(job, "원문 미전달: 시작 실패 4/4; 60초마다 자동 재시도", held=False)
+            self._warn(
+                job, "start", "Input not sent: 4 failed starts. Retrying every 60s.", held=False
+            )
 
     def _prepare(self, job: Job, directory: Path) -> tuple[Path, list[str]] | None:
         try:
@@ -163,7 +169,7 @@ class Engine:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         except (OSError, ValueError) as exc:
             if isinstance(exc, ValueError):
-                self._warn(job, str(exc))
+                self._warn(job, "options", str(exc))
             self._retry(job)
             return None
         return cwd, options
@@ -199,7 +205,7 @@ class Engine:
         cwd, options = prepared
         bound = self.hub.bound(key.session)
         if bound and (not bound.is_relative_to(directory) or not same_session(bound, key.session)):
-            self._warn(job, "세션 파일과 번호 불일치")
+            self._warn(job, "session", "Session file and ID do not match")
             return False
         source = ["--resume", str(bound)] if bound else ["--session-id", str(UUID(key.session))]
         argv = [
@@ -273,7 +279,7 @@ class Engine:
             _ = await self.start(job)
             return
         if not exited(pid):
-            self._warn(job, "종료·세션 확인 불가 또는 이어 가기 중단")
+            self._warn(job, "resume", "Exit or session unconfirmed, or resume interrupted")
             return
         observed = self.hub.captured(key.call)
         if observed and (observed.settled or not self.hub.planned(key.call)):
@@ -282,7 +288,7 @@ class Engine:
         path = self.hub.bound(key.session)
         with self.retiring(key):
             if path is None or not same_session(path, key.session) or not self.hub.interrupted(key):
-                self._warn(job, "종료·세션 확인 불가 또는 이어 가기 중단")
+                self._warn(job, "resume", "Exit or session unconfirmed, or resume interrupted")
                 return
         if not self._draining:
             following = self.hub.claim(target=key.request)
@@ -346,12 +352,12 @@ class Engine:
     async def _confirm(self, job: Job, result: Result) -> None:
         key = job.identity
         if not result.settled:
-            self._warn(job, "종료 결과 수신 후 세션 정착 미확인")
+            self._warn(job, "settlement", "Result received but session settlement unconfirmed")
             return
         if (result.status == "completed" or result.rate_limited) and not same_session(
             Path(result.file), key.session
         ):
-            self._warn(job, "세션 파일과 번호 불일치")
+            self._warn(job, "session", "Session file and ID do not match")
             return
         if result.status == "error" and result.rate_limited:
             await self._inspect(key.model, result)
@@ -384,7 +390,7 @@ class Engine:
                     live.close()
         except (BrokenPipeError, ValidationError, ProtocolError):
             live.close()
-            self._warn(live.rpc.job, "실행기 응답 확인 실패")
+            self._warn(live.rpc.job, "response", "Could not verify the runner response")
 
     async def step(self, wait_seconds: float | None = 0) -> bool:
         """Handle one command event or a proven process exit."""
@@ -423,7 +429,7 @@ class Engine:
             self.hub.effects.failed_item(f"rpc:{call}", exc)
             live.close()
             if call not in self._live:
-                self._warn(live.rpc.job, "실행기 종료 확인 필요")
+                self._warn(live.rpc.job, "exit", "Check whether the runner exited")
         if call in self._live:
             live.reader = asyncio.create_task(_read(live.process))
 
@@ -445,7 +451,7 @@ class Engine:
         await self._wait_children(deadline, pump)
         for live in self._live.values():
             if self.hub.issued(live.rpc.job.identity.call) is not None:
-                self._warn(live.rpc.job, "재시작 대기 상한 도달", held=False)
+                self._warn(live.rpc.job, "restart", "Restart wait timed out", held=False)
         self._deadline = None
         pending = tuple(dict.fromkeys((*self._live, *self._opening, *self.hub.outstanding())))
         if pending:

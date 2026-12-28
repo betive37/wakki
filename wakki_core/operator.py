@@ -254,9 +254,7 @@ class Operator:
                     hub.edited(item.part, message, saved)
                     self._complete(control, number, saved)
             return
-        hub.report(
-            Report(work=work, event=f"edit:{number}", content=f"{number}: 게시 수정 확인 필요")
-        )
+        hub.report(Report(work=work, event=f"edit:{number}", content=f"{number}: verify the edit"))
 
     @staticmethod
     def _check_correction(number: str, *, corrected: bool) -> None:
