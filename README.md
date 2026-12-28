@@ -110,11 +110,26 @@ wakki ask wakki.toml "$(uuidgen)" alerts    < /dev/null   # things that need a l
 
 </details>
 
+### Local notifications
+
+Use the `key` of an existing work item from `status` or `lead` for a private alert.
+Give each event a unique number and reuse it only to retry the same event.
+
+```sh
+printf '%s\n' '{"target":"lead","content":"The export finished."}' |
+  wakki ask wakki.toml export-42 notice
+```
+
+Notifications are data, not instructions. An idle task wakes up; a busy one reads
+the batch on its next turn, after any waiting owner messages. A reply goes to the
+same room as a new post. Closed or stopped tasks route to the lead instead.
+
 ### Working folders
 
-By default wakki records its starting directory and keeps using it across restarts.
-When upgrading an older ledger without directory records, start the new version
-from the original directory once. Keep that directory allowed for existing work.
+Without folder settings, wakki follows the directory you start it from. When
+you enable folders, existing tasks keep their last directory. Include it in
+`folder_roots`. If upgrading a ledger that predates folder records, launch
+from the original directory once. Run `wakki check` from the service directory.
 
 To set channel defaults, put `folder_roots` **before** `[access]` in `wakki.toml`
 and add the `[room_folders]` table at the end:
@@ -136,7 +151,7 @@ channel's default. Several threads can run in the same folder at the same time.
 
 To override the default, start the first message with `!folder /absolute/path`
 on its own line. Add the task below it, or send just the line for confirmation.
-You can also choose a folder locally before work starts:
+You can also choose or correct a folder locally before the task is assigned:
 
 ```sh
 printf '%s\n' '{"room":"THREAD_ID","folder":"/home/me/projects/example"}' |
@@ -147,7 +162,36 @@ If the first choice fails, edit it or send a corrected `!folder` line. Messages
 wait in order; they never silently fall back to a different directory. Once set,
 the directory stays fixed. Any later `!folder` line, including one added by an
 edit, is ordinary message text. If the directory disappears, wakki posts one
-notice for that interruption. Restore it to resume the same task.
+notice for that interruption. Restore it to resume the same task. A folder-only
+command is complete after confirmation. Send a new message to start work.
+
+### Channel models
+
+Add these tables at the end of `wakki.toml`. Use the channel ID, not a thread ID.
+Threads inherit their channel's model list. Unlisted channels keep their existing
+selection. The `research` profile has one model and no fallback.
+
+```toml
+[room_profiles]
+"CHANNEL_ID" = "research"
+
+[profile_configs]
+research = "research.yml"
+```
+
+`profile_configs` is optional. The runner receives the file via `--config`
+for that profile. Relative paths start at the configuration file's directory.
+
+### Task status
+
+```sh
+wakki ask wakki.toml "$(uuidgen)" status < /dev/null
+```
+
+Read `result.cards` for each task's `key`, `room`, `thread_id`, `folder`, latest
+`model`, `status`, `live`, `held_by`, `open_questions` and `last_report_ms`
+(Unix milliseconds, or `null` before the first progress report). A task waiting
+for its folder has `live: false` and `held_by: "folder"`.
 
 ## What we stick to
 

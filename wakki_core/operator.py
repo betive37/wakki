@@ -15,12 +15,13 @@ from typing import TYPE_CHECKING, Final, Literal
 import httpx2
 from pydantic import TypeAdapter, ValidationError
 
-from . import requests
+from . import notices, requests
 from .agenda import Alarm
 from .board import snapshot
 from .discord import Message, Snowflake
 from .domain import (
     Address,
+    Assignment,
     CallId,
     DeferredError,
     PartId,
@@ -506,22 +507,26 @@ class Operator:
         if action == "resolve":
             order = _Decision.model_validate_json(raw)
             self._confirm(hub, hub.grounds(order.part, order.proof))
-        return hub.apply_once(
-            number,
-            action + ":" + raw,
-            lambda db: _done(number, self._apply(hub, db, action, raw)),
-        )
+
+        def apply(db: sqlite3.Connection) -> str:
+            if action == "notice":
+                return _done(number, notices.accept(db, number, raw))
+            return _done(number, self._apply(hub, db, action, raw))
+
+        return hub.apply_once(number, action + ":" + raw, apply)
 
     @contextmanager
-    def retiring(self, gate: Trial, hub: Store, call: CallId) -> Generator[None]:
-        """Order accepted progress before retirement, including recovery of a stopped child."""
+    def retiring(self, gate: Trial, hub: Store, key: Assignment) -> Generator[None]:
+        """Keep accepted progress and the next batch on the correct side of retirement."""
         with gate.control as db:
             _ = db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
                 """SELECT number,action,payload,generation FROM operator_request
-                   WHERE action='progress' AND result IS NULL AND payload->>'$.call'=?
+                   WHERE result IS NULL AND (
+                       (action='progress' AND payload->>'$.call'=?)
+                       OR (action='notice' AND payload->>'$.target'=?))
                    ORDER BY rowid""",
-                (call,),
+                (key.call, key.work),
             ).fetchall()
             for request in TypeAdapter(list[tuple[str, str, str, str]]).validate_python(rows):
                 self._process(gate, hub, request)

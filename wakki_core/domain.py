@@ -48,6 +48,39 @@ class Letter(Value):
     attachments: tuple[Text, ...] = ()
 
 
+class Destination(Value):
+    """A channel and a history floor, not a message to reply to."""
+
+    service: Literal["discord"]
+    space: Text
+    room: Text
+    after: Text
+
+
+class Notice(Value):
+    """Local input has no author, quoted message, or command field."""
+
+    target: Text
+    content: Text
+
+
+class Update(Value):
+    """One receipt and its untrusted data."""
+
+    number: Text
+    content: Text
+
+
+class Batch(Value):
+    """One turn of notifications for an existing conversation."""
+
+    kind: Literal["notice"] = "notice"
+    source: Destination
+    conversation: Text
+    during: CallId | None
+    items: Annotated[tuple[Update, ...], Field(min_length=1)]
+
+
 class Assignment(Value):
     """A runner must return the entire identity issued for this attempt."""
 
@@ -63,7 +96,14 @@ class Job:
     """One immutable request snapshot and the current invocation."""
 
     identity: Assignment
-    letter: Letter
+    payload: Letter | Batch
+
+    @property
+    def letter(self) -> Letter:
+        """Only an owner's turn can supply an original message."""
+        if not isinstance(self.payload, Letter):
+            raise TypeError(self.identity.request)
+        return self.payload
 
 
 class Upload(Value):
@@ -93,12 +133,22 @@ def options(part: str, buttons: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
 class Post(Value):
     """The sole public payload, addressed by the ledger and not by the runner."""
 
-    source: Address
+    source: Address | Destination
     part: PartId
     position: int
     body: Text
     files: tuple[Upload, ...] = ()
     buttons: tuple[Text, ...] = ()
+
+    @property
+    def reply_to(self) -> str | None:
+        """A notification has no Discord parent message."""
+        return self.source.message if isinstance(self.source, Address) else None
+
+    @property
+    def floor(self) -> str:
+        """Read history back to a real message that preceded this post."""
+        return self.source.message if isinstance(self.source, Address) else self.source.after
 
     @property
     def nonce(self) -> str:

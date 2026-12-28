@@ -19,6 +19,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from wakki_core import service
 from wakki_core.agenda import Alarm
+from wakki_core.domain import Address
 from wakki_core.engine import Engine
 from wakki_core.gateway import Dispatch
 from wakki_core.intake import Intake
@@ -112,8 +113,9 @@ class LocalDiscord:
         response = self.net.request(request)
         if req.method == "POST" and path.endswith("/messages") and response.is_success:
             payload = self.net.sent[-1]
-            ref = _FRAME.validate_python(payload["message_reference"])
-            self.replies.put_nowait((path.split("/")[1], str(ref["message_id"])))
+            if "message_reference" in payload:
+                ref = _FRAME.validate_python(payload["message_reference"])
+                self.replies.put_nowait((path.split("/")[1], str(ref["message_id"])))
         return web.Response(
             body=response.content, status=response.status_code, content_type="application/json"
         )
@@ -299,6 +301,7 @@ def test_history_recovers_after_transfer_and_owner_closes_decision(
             assert await gate.operate("blue", POLICY, EXE, transfer=False) == "green"
             assert len(recorded(gate.sessions, job)) == 2
             [receipt] = list(gate.receiver.history())
+            assert isinstance(receipt.post.source, Address)
             assert receipt.post.source.message == REF
             proof = receipt.post.source.model_copy(update={"message": receipt.message})
             part = receipt.post.part

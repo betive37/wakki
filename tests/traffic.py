@@ -97,11 +97,12 @@ def measure(directory: Path, count: int) -> Counts:
     with peer(directory / "discord.db") as receiver:
         for receipt in receiver.history():
             part = receipt.post
-            key = (part.source.space, part.source.room, part.source.message)
+            assert part.reply_to is not None
+            key = (part.source.space, part.source.room, part.reply_to)
             assert part.source.service == "discord"
             reordered += int(part.position != seen[key])
             seen[key] += 1
-            by_room.setdefault(part.source.room, []).append((part.source.message, part.position))
+            by_room.setdefault(part.source.room, []).append((part.reply_to, part.position))
             actual[(*key, part.position, part.body)] += 1
     reordered += sum(history != wanted_by_room.get(room) for room, history in by_room.items())
     return Counts(

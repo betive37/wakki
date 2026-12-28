@@ -10,7 +10,8 @@ CREATE TABLE folder_input (
 INSERT INTO folder_input
 SELECT r.request_id, bound_input(r.letter)
 FROM request r JOIN work w USING(session_id) LEFT JOIN folder_hold h USING(request_id)
-WHERE w.folder IS NOT NULL AND (h.notice IS NULL OR h.notice IN ('confirmed','missing')
+WHERE had_folders() AND w.folder IS NOT NULL
+    AND (h.request_id IS NULL OR h.notice IN ('confirmed','missing')
     OR EXISTS (SELECT 1 FROM invocation i JOIN dispatch USING(call_id)
                WHERE i.request_id=r.request_id))
     AND (r.letter->>'$.content'='!folder' OR r.letter->>'$.content' GLOB '!folder *'

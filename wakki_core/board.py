@@ -39,6 +39,7 @@ class _Row(BaseModel):
     room: str
     parent: str | None = None
     folder: str | None = None
+    folder_missing: bool = False
     model: str | None
     last_report_ms: int | None = None
     opened_ms: int | None
@@ -72,8 +73,9 @@ def snapshot(path: Path) -> bytes:
     for row in rows:
         work = _Row.model_validate(dict(row))
         questions = TypeAdapter(list[str]).validate_json(work.dialogs)
-        live = work.running and not work.held and work.closed_ms is None
-        gone = work.closed_ms is not None or work.held
+        held = "folder" if work.folder_missing else "runner" if work.held else None
+        gone = work.closed_ms is not None or held is not None
+        live = work.running and not gone
         cards.append(
             Card(
                 key=work.work_id,
@@ -90,7 +92,7 @@ def snapshot(path: Path) -> bytes:
                 live=live,
                 status="open" if work.closed_ms is None else "closed",
                 closed_ms=work.closed_ms,
-                held_by="runner" if work.held else None,
+                held_by=held,
                 dialogs=tuple({"id": q} for q in questions),
             )
         )

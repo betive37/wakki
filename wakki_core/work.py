@@ -265,7 +265,7 @@ class Work(State):
             rows = self._db.execute(
                 """SELECT request_id FROM pending JOIN work USING(session_id)
                    JOIN policy USING(work_id) WHERE config->>'$.manual'=1
-                   ORDER BY length(message),message,ordinal LIMIT 1"""
+                   ORDER BY message IS NULL,length(message),message,ordinal LIMIT 1"""
             ).fetchall()
             return (_STR.validate_python(rows)[0][0], fixed) if rows else None
         rows = self._db.execute(
@@ -273,7 +273,8 @@ class Work(State):
                JOIN allowed_models m USING(work_id)
                WHERE (? IS NULL OR request_id=?) AND NOT EXISTS (
                SELECT 1 FROM capacity c WHERE c.model=m.value AND c.available=0)
-               ORDER BY EXISTS (SELECT 1 FROM invocation i WHERE i.request_id=pending.request_id)
+               ORDER BY message IS NULL,
+               EXISTS (SELECT 1 FROM invocation i WHERE i.request_id=pending.request_id)
                DESC,length(message),message,ordinal,
                coalesce((SELECT CASE WHEN o.status='quota' THEN -1 ELSE 1 END
                          FROM continuation c JOIN invocation i ON i.call_id=c.previous
@@ -516,6 +517,14 @@ class Work(State):
                 )
             if result.answer() is None:
                 self._finish_empty(result)
+                if (
+                    result.confirmed
+                    and db.execute(
+                        "SELECT 1 FROM request WHERE request_id=? AND message IS NULL",
+                        (key.request,),
+                    ).fetchone()
+                ):
+                    return True
                 reason = "빈 답으로 게시 생략" if result.confirmed else result.status
                 self._record(
                     db,

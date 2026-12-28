@@ -178,6 +178,7 @@ def test_same_promise_in_two_rooms_closes_only_one(tmp_path: Path) -> None:
         for room in ("222", "444"):
             job = submit(hub, sink, original(DUE - 9, room))
             assert hub.schedule(schedule(job, room))
+        assert isinstance(sink.sent[0].post.source, Address)
         proof = sink.sent[0].post.source.model_copy(update={"message": sink.sent[0].message})
         assert not hub.fulfill("444", proof)
         assert hub.fulfill("222", proof)
@@ -356,6 +357,7 @@ def test_last_part_after_due_is_late(tmp_path: Path) -> None:
         sink.when += 1
         assert hub.deliver(sink) == 1
         for r in sink.sent:
+            assert isinstance(r.post.source, Address)
             assert not hub.fulfill("a", r.post.source.model_copy(update={"message": r.message}))
         assert hub.fire(DUE + 2) == 1
 

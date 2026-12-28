@@ -15,11 +15,11 @@ from uuid import UUID
 import anyio
 from pydantic import ValidationError
 
-from .domain import CallId, Job, Report
+from .domain import Assignment, CallId, Job, Report
 from .effects import PausedError, suspend
 from .protocol import Conversation, ProtocolError, Usage, command, prompt
 from .reporting import Lead
-from .store import Store
+from .store import OutsideRootsError, Store
 from .work import Availability, Result, exited, same_session
 
 _GRACE: Final = 120
@@ -67,14 +67,16 @@ class Engine:
     ) -> None:
         """Only the ledger writer consumes process events."""
         self.hub: Final = hub
-        self.retiring: Callable[[CallId], AbstractContextManager[None]] = lambda _: nullcontext()
+        self.retiring: Callable[[Assignment], AbstractContextManager[None]] = lambda _: (
+            nullcontext()
+        )
         self._lead: Final = lead
         self.root: Final = root.resolve()
         self.exe: Final = executable.resolve()
         self._live: Final[dict[CallId, _Live]] = {}
         self._draining: bool = False
         self._deadline: float | None = None
-        self._opening: Final[set[CallId]] = set()
+        self._opening: Final[dict[CallId, str]] = {}
         self._samples: Final = dict[str, asyncio.Task[Availability | None]]()
 
     def _warn(self, job: Job, reason: str, *, held: bool = True) -> None:
@@ -153,8 +155,8 @@ class Engine:
     def _prepare(self, job: Job, directory: Path) -> tuple[Path, list[str]] | None:
         try:
             cwd = self.hub.working_directory(job.identity.work)
-        except ValueError:
-            self.hub.missing_directory(job.identity)
+        except ValueError as exc:
+            self.hub.missing_directory(job.identity, outside=isinstance(exc, OutsideRootsError))
             return None
         try:
             options = self.hub.runner_options(job.identity)
@@ -166,14 +168,28 @@ class Engine:
             return None
         return cwd, options
 
+    def _session_free(self, key: Assignment) -> bool:
+        for call, live in self._live.items():
+            if live.rpc.job.identity.session == key.session:
+                # A preempted reservation may still have a process opening the session.
+                # Reap it in step() before due_openings retries the new reservation.
+                if not live.deferred and self.hub.issued(call) is None:
+                    live.deferred = True
+                    live.close()
+                    with suppress(ProcessLookupError):
+                        live.process.terminate()
+                return False
+        return True
+
     async def start(self, job: Job) -> bool:
         """Never send the same prompt to a second process."""
         key = job.identity
         if (
             self._draining
             or key.call in self._live
-            or key.call in self._opening
+            or key.session in self._opening.values()
             or not self.hub.can_open(key.call, time())
+            or not self._session_free(key)
         ):
             return False
         directory = self.root / key.session
@@ -199,7 +215,7 @@ class Engine:
             *options,
             *source,
         ]
-        self._opening.add(key.call)
+        self._opening[key.call] = key.session
         try:
             if not self.hub.effects.admit():
                 return False
@@ -216,7 +232,7 @@ class Engine:
             self._retry(job)
             return False
         finally:
-            self._opening.remove(key.call)
+            del self._opening[key.call]
         self._live[key.call] = _Live(
             Conversation(job, directory, bound),
             process,
@@ -240,7 +256,7 @@ class Engine:
         return job
 
     def _settle(self, result: Result) -> None:
-        with self.retiring(result.identity.call):
+        with self.retiring(result.identity):
             if self.hub.record(result) and (answer := result.answer()):
                 _ = self.hub.answer(answer)
 
@@ -264,7 +280,7 @@ class Engine:
             await self._confirm(job, observed)
             return
         path = self.hub.bound(key.session)
-        with self.retiring(key.call):
+        with self.retiring(key):
             if path is None or not same_session(path, key.session) or not self.hub.interrupted(key):
                 self._warn(job, "종료·세션 확인 불가 또는 이어 가기 중단")
                 return

@@ -1,5 +1,6 @@
 """Single writer for all persistent changes, including the public send boundary."""
 
+import os
 import sqlite3
 from collections.abc import Generator, Iterator
 from contextlib import closing, contextmanager
@@ -13,13 +14,14 @@ from uuid import uuid4
 from pydantic import TypeAdapter
 from typing_extensions import override
 
-from . import reporting
+from . import notices, reporting
 from .agenda import Agenda, Alarm
 from .database import Database
 from .discord import Snowflake
 from .domain import (
     Answer,
     Assignment,
+    Batch,
     CallId,
     DeferredError,
     Job,
@@ -40,12 +42,16 @@ from .inspection import Check, Inspector
 from .state import Scan
 from .work import Policy
 
-_VERSION: Final = 17
+_VERSION: Final = 20
+_FOLDER_VERSION: Final = 14
 _WORKSPACE_VERSION: Final = 15
 _INPUT_VERSION: Final = 16
+_PINNED_VERSION: Final = 18
 _NOTICES: Final = {
     "default": "Default folder unavailable. Restore it or send !folder /absolute/path.",
-    "choice": "Folder missing or not allowed. Edit the first line to !folder /absolute/path.",
+    "choice": "Folder missing or inaccessible. Edit the first line to !folder /absolute/path.",
+    "outside": "Folder outside allowed roots. Use !folder /absolute/path with an allowed folder.",
+    "restricted": "Assigned folder outside allowed roots. Update folder_roots and restart.",
     "assigned": "A local folder was selected. Remove the !folder line or correct its path.",
     "missing": "Assigned folder unavailable. Restore it to resume this task.",
     "confirmed": "Folder set for this thread.",
@@ -55,6 +61,7 @@ _FILES: Final = TypeAdapter(tuple[Upload, ...])
 _EXPIRY: Final = 5
 _STRINGS: Final = TypeAdapter(list[tuple[str]])
 _JOB: Final = TypeAdapter(tuple[str, str, str, str, str, str])
+_INPUT: Final = TypeAdapter(Letter | Batch)
 _POSTS: Final = TypeAdapter(list[tuple[str, str, int, str, int, str, str, str, int]])
 
 
@@ -70,6 +77,10 @@ def _id() -> str:
     return uuid4().hex
 
 
+class OutsideRootsError(ValueError):
+    """A directory exists but the configured roots do not cover it."""
+
+
 def checked_directory(path: Path, roots: tuple[Path, ...]) -> Path:
     """Check the real target, including the final component of a symlink."""
     if not path.is_absolute():
@@ -79,8 +90,11 @@ def checked_directory(path: Path, roots: tuple[Path, ...]) -> Path:
     except (OSError, RuntimeError) as exc:
         reason = "Working directory unavailable"
         raise ValueError(reason) from exc
-    if not actual.is_dir() or not any(actual.is_relative_to(root) for root in roots):
-        reason = "Working directory not allowed"
+    if not any(actual.is_relative_to(root) for root in roots):
+        reason = "Working directory not allowed: outside allowed roots"
+        raise OutsideRootsError(reason)
+    if not os.access(actual, os.X_OK) or not actual.is_dir():
+        reason = "Working directory missing or inaccessible"
         raise ValueError(reason)
     return actual
 
@@ -99,6 +113,76 @@ def _body(letter: Letter) -> str | None:
 
 def _bound_input(raw: str) -> str | None:
     return _body(_directive(Letter.model_validate_json(raw))[1])
+
+
+def _pinned(db: sqlite3.Connection, version: int, directory: Path) -> bool:
+    """Mirror the v16 and v18 bindings before upgrading an older ledger."""
+    if version >= _PINNED_VERSION:
+        return db.execute("SELECT 1 FROM workspace WHERE pinned").fetchone() is not None
+    if version < _FOLDER_VERSION:
+        return False
+    if db.execute(
+        """SELECT 1 WHERE EXISTS (SELECT 1 FROM work WHERE folder<>?)
+           OR EXISTS (SELECT 1 FROM folder_choice)""",
+        (str(directory),),
+    ).fetchone():
+        return True
+    if version >= _INPUT_VERSION:
+        return (
+            db.execute("SELECT 1 FROM folder_input UNION ALL SELECT 1 FROM folder_hold").fetchone()
+            is not None
+        )
+    if version == _WORKSPACE_VERSION:
+        if db.execute(
+            """SELECT 1 FROM folder_hold JOIN request USING(request_id)
+               JOIN work USING(session_id) WHERE folder IS NULL"""
+        ).fetchone():
+            return True
+        # v16 discards a rejected directive in an already bound room.
+        rows = db.execute(
+            """SELECT letter FROM request r JOIN work USING(session_id)
+               LEFT JOIN folder_hold h USING(request_id)
+               WHERE folder IS NOT NULL AND (h.request_id IS NULL
+                   OR h.notice IN ('confirmed','missing')
+                   OR EXISTS (SELECT 1 FROM invocation i JOIN dispatch USING(call_id)
+                              WHERE i.request_id=r.request_id))"""
+        )
+    else:
+        rows = db.execute(
+            "SELECT letter FROM request JOIN work USING(session_id) WHERE folder IS NOT NULL"
+        )
+    return any(
+        _directive(Letter.model_validate_json(raw))[0] is not None
+        for (raw,) in _STRINGS.validate_python(rows)
+    )
+
+
+def saved_folders(
+    db: sqlite3.Connection, *, configured: bool
+) -> tuple[Path, list[tuple[str, Path]]]:
+    """Predict the writer's initial bindings without upgrading this read-only snapshot."""
+    (version,) = TypeAdapter(tuple[int]).validate_python(
+        db.execute("PRAGMA user_version").fetchone()
+    )
+    if version >= _WORKSPACE_VERSION:
+        (directory,) = TypeAdapter(tuple[str]).validate_python(
+            db.execute("SELECT directory FROM workspace").fetchone()
+        )
+        cwd = Path(directory)
+    else:
+        cwd = Path.cwd()
+    if not configured and not _pinned(db, version, cwd):
+        return Path.cwd(), []
+    if version < _FOLDER_VERSION:
+        rows = db.execute(
+            "SELECT room,? FROM work WHERE room NOT IN (SELECT room FROM removed)", (str(cwd),)
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT room,folder FROM work WHERE room NOT IN (SELECT room FROM removed)"
+        ).fetchall()
+    bindings = TypeAdapter(list[tuple[str, str | None]]).validate_python(rows)
+    return cwd, [(room, Path(folder)) for room, folder in bindings if folder]
 
 
 @contextmanager
@@ -142,6 +226,7 @@ def ledger(
                 db.create_function("initial_folder", 0, lambda: directory)
             if version < _INPUT_VERSION:
                 db.create_function("bound_input", 1, _bound_input)
+                db.create_function("had_folders", 0, lambda: version >= _FOLDER_VERSION)
             for step in range(max(version, 1) + 1, _VERSION + 1):
                 script = Path(__file__).with_name(f"v{step}.sql").read_text(encoding="utf-8")
                 _ = db.executescript(script)
@@ -154,9 +239,27 @@ class Store(Agenda):
     folder_roots: tuple[Path, ...] = ()
     room_folders: dict[Snowflake, Path] | None = None
 
+    def bind_folders(self, roots: tuple[Path, ...], rooms: dict[Snowflake, Path]) -> None:
+        """Bind one service generation before any claim, including on handover."""
+        self.folder_roots = roots
+        self.room_folders = rooms
+        with self._write() as db:
+            if roots or rooms:
+                _ = db.execute("UPDATE workspace SET pinned=1 WHERE NOT pinned")
+            else:
+                try:
+                    cwd = Path.cwd()
+                except FileNotFoundError:
+                    _ = db.execute(
+                        "INSERT OR IGNORE INTO warning VALUES ('folder:cwd',?)",
+                        ("Launch directory removed; keeping saved folders.",),
+                    )
+                else:
+                    _ = db.execute("UPDATE workspace SET directory=? WHERE NOT pinned", (str(cwd),))
+
     @cached_property
     def default_folder(self) -> Path:
-        """Use the location recorded when the workspace was initialized."""
+        """Use the directory selected at service startup, not the console's working directory."""
         (directory,) = TypeAdapter(tuple[str]).validate_python(
             self._db.execute("SELECT directory FROM workspace").fetchone()
         )
@@ -180,11 +283,17 @@ class Store(Agenda):
         """A local or direct owner choice can precede, but never move, a work."""
         folder = self._checked(path)
         with self._write() as db:
-            existing = self.folder_for(room)
-            if existing is None:
-                _ = db.execute("INSERT INTO folder_choice VALUES (?,?)", (room, str(folder)))
-                self._resolve_folder(room)
-            elif existing != folder:
+            if not db.execute(
+                "SELECT 1 FROM work WHERE room=? AND folder IS NOT NULL", (room,)
+            ).fetchone():
+                _ = db.execute(
+                    """INSERT INTO folder_choice VALUES (?,?)
+                       ON CONFLICT(room) DO UPDATE SET folder=excluded.folder""",
+                    (room, str(folder)),
+                )
+                _ = db.execute("UPDATE workspace SET pinned=1 WHERE NOT pinned")
+                self._resolve_folder(room, chosen=True)
+            elif self.folder_for(room) != folder:
                 reason = "Working directory already assigned"
                 raise ValueError(reason)
         return str(folder)
@@ -211,12 +320,13 @@ class Store(Agenda):
             is not None
         )
 
-    def _folder_notice(self, request: str, notice: str) -> None:
+    def _folder_notice(self, request: str, notice: str, *, public_only: bool = False) -> None:
         key = _id()
-        if notice != "confirmed":
+        if notice != "confirmed" and not public_only:
             _ = self._db.execute(
                 """INSERT INTO warning SELECT ?,
-                   room||'/'||message||': '||? FROM request WHERE request_id=?""",
+                   room||'/'||coalesce(message,request_id)||': '||?
+                   FROM request WHERE request_id=?""",
                 (f"folder:{notice}:{key}", _NOTICES[notice], request),
             )
         _ = self.schedule(
@@ -245,14 +355,23 @@ class Store(Agenda):
     ) -> tuple[str | None, Path] | None:
         if reason in ("choice", "default") and local and self._candidate(local) == local:
             return None, local
+        outside: set[str] = set()
         for request, choice in choices:
-            candidate = self._candidate(choice or local or default)
-            if candidate and (local is None or candidate == local):
+            try:
+                candidate = self._checked(choice or local or default)
+            except OutsideRootsError:
+                outside.add(request)
+                continue
+            except ValueError:
+                continue
+            if local is None or candidate == local:
                 return request, candidate
         for request, choice in choices:
             notice = "choice" if choice else "default"
             if local and choice:
                 notice = "assigned"
+            if request in outside:
+                notice = "outside"
             if self._db.execute(
                 """INSERT INTO folder_hold VALUES (?,?) ON CONFLICT(request_id)
                    DO UPDATE SET notice=excluded.notice WHERE notice IS NOT excluded.notice""",
@@ -261,7 +380,7 @@ class Store(Agenda):
                 self._folder_notice(request, notice)
         return None
 
-    def _resolve_folder(self, room: str) -> None:
+    def _resolve_folder(self, room: str, *, chosen: bool = False) -> None:
         """Interpret commands once, in the transaction that fixes the directory."""
         rows = _HELD.validate_python(
             self._db.execute(
@@ -281,10 +400,12 @@ class Store(Agenda):
         local = self.folder_for(room)
         default = (self.room_folders or {}).get(parent, self.default_folder)
         choices = [(key, path) for key, path, _ in requests if key == first or path is not None]
-        selection = self._select_folder(choices, local, default, reason)
+        selection = self._select_folder(choices, local, default, "choice" if chosen else reason)
         if selection is None:
             return
         selected, folder = selection
+        if local or any(choice is not None for _, choice in choices):
+            _ = self._db.execute("UPDATE workspace SET pinned=1 WHERE NOT pinned")
         _ = self._db.execute(
             "UPDATE work SET folder=? WHERE room=? AND folder IS NULL", (str(folder), room)
         )
@@ -297,14 +418,36 @@ class Store(Agenda):
                 if request == selected and effective is None:
                     self._folder_notice(request, "confirmed")
 
-    def missing_directory(self, identity: Assignment) -> None:
+    def _announce_missing(self, work: WorkId) -> None:
+        row = TypeAdapter(tuple[str, str] | None).validate_python(
+            self._db.execute(
+                """SELECT request_id,folder_due FROM work JOIN standing USING(session_id)
+                   WHERE work_id=? AND folder_due IS NOT NULL AND alive
+                   AND finished=0 AND message IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM folder_input f
+                                   WHERE f.request_id=standing.request_id AND f.body IS NULL)
+                   ORDER BY length(message),message LIMIT 1""",
+                (work,),
+            ).fetchone()
+        )
+        if row:
+            self._folder_notice(*row, public_only=True)
+            _ = self._db.execute("UPDATE work SET folder_due=NULL WHERE work_id=?", (work,))
+
+    def missing_directory(self, identity: Assignment, *, outside: bool = False) -> None:
         """Pause the work, not its original or its unissued reservation."""
         with self._write() as db:
+            notice = "restricted" if outside else "missing"
             if db.execute(
-                "UPDATE work SET folder_missing=1 WHERE work_id=? AND NOT folder_missing",
-                (identity.work,),
+                """UPDATE work SET folder_missing=1,folder_due=?
+                   WHERE work_id=? AND NOT folder_missing""",
+                (notice, identity.work),
             ).rowcount:
-                self._folder_notice(identity.request, "missing")
+                _ = db.execute(
+                    "INSERT INTO warning VALUES (?,?)",
+                    (f"folder:{notice}:{_id()}", f"{identity.work}: {_NOTICES[notice]}"),
+                )
+                self._announce_missing(identity.work)
 
     def retry_folders(self) -> None:
         """Retry missing directories in the existing room recovery pass."""
@@ -471,6 +614,8 @@ class Store(Agenda):
                    WHERE service=? AND space=? AND room=? AND conversation=?""",
                 (request, letter.model_dump_json(), *route),
             )
+            notices.prioritize(db, request)
+            self._announce_missing(self.work_for(request))
             return request
 
     def _job(self, call: CallId) -> Job | None:
@@ -491,17 +636,19 @@ class Store(Agenda):
             call=CallId(invocation),
             model=model,
         )
-        return Job(identity, Letter.model_validate_json(raw))
+        return Job(identity, _INPUT.validate_json(raw))
 
     def claim(self, model: str | None = None, *, target: RequestId | None = None) -> Job | None:
         """Pick a queued request only if its directly bound session is idle."""
         with self._write() as db:
+            notices.forward_blocked(db)
             selected = self._select(model, target)
             if selected is None:
                 if self.profiles:
                     _ = db.execute(
                         """INSERT INTO warning
-                           SELECT 'models:'||request_id,pending.room||'/'||message||
+                           SELECT 'models:'||request_id,pending.room||'/'||
+                               coalesce(message,request_id)||
                                ': No allowed model available; waiting for capacity'
                            FROM pending JOIN work w USING(session_id)
                            JOIN limits l ON l.channel=coalesce(w.parent,w.room)
@@ -620,12 +767,13 @@ class Store(Agenda):
             job = self._job(identity.call)
             if job is None or job.identity != identity:
                 return False
+            if isinstance(job.payload, Batch) and answer.buttons:
+                return False
             if self.managed(identity.work) and not self._approved(answer):
                 return False
             changed = db.execute(
                 """UPDATE invocation SET phase='answered' WHERE call_id=? AND phase='running'
-                   AND request_id NOT IN (SELECT r.request_id FROM request r JOIN stopped s
-                   USING(service,space,room,message))""",
+                   AND request_id IN (SELECT request_id FROM standing WHERE alive)""",
                 (identity.call,),
             )
             if not changed.rowcount:
@@ -698,12 +846,12 @@ class Store(Agenda):
         ):
             yield Report.model_validate_json(raw)
 
-    def _post(self, source: Letter, part: str, pos: int, body: str, files: str) -> Post:
+    def _post(self, raw: str, part: str, pos: int, body: str, files: str) -> Post:
         codes = self._db.execute(
             "SELECT label FROM button WHERE part_id=? ORDER BY rowid", (part,)
         ).fetchall()
         return Post(
-            source=source.source,
+            source=_INPUT.validate_json(raw).source,
             part=PartId(part),
             position=pos,
             body=body,
@@ -719,8 +867,7 @@ class Store(Agenda):
         ).fetchall()
         data = TypeAdapter(list[tuple[str, str, int, str, str]]).validate_python(rows)
         return tuple(
-            self._post(Letter.model_validate_json(raw), part, pos, body, files)
-            for raw, part, pos, body, files in data
+            self._post(raw, part, pos, body, files) for raw, part, pos, body, files in data
         )
 
     def _outgoing(self) -> Iterator[tuple[Post, bool, WorkId, CallId, bool]]:
@@ -741,7 +888,7 @@ class Store(Agenda):
         for raw, part, pos, body, issued, work, files, call, inspect in _POSTS.validate_python(
             rows
         ):
-            post = self._post(Letter.model_validate_json(raw), part, pos, body, files)
+            post = self._post(raw, part, pos, body, files)
             yield post, bool(issued), WorkId(work), CallId(call), bool(inspect)
 
     def _inspect(self, inspector: Inspector, call: CallId) -> None:
@@ -848,7 +995,7 @@ class Store(Agenda):
         ).fetchall()
         data = TypeAdapter(list[tuple[str, str, int, str, str]]).validate_python(rows)
         for raw, part, pos, body, files in data:
-            post = self._post(Letter.model_validate_json(raw), part, pos, body, files)
+            post = self._post(raw, part, pos, body, files)
             _ = self.effects.submit(f"post:{part}", partial(self._settle_one, sink, post))
 
     def _settle_one(self, sink: Sink, post: Post) -> None:
@@ -942,7 +1089,8 @@ class Store(Agenda):
     def _advance(self, sink: Sink, post: Post, work: WorkId, *, started: bool) -> bool:
         self.effects.guard(partial(self._pending, post.part))
         key = post.source
-        where = f"{key.service}:{key.space}/{key.room}/{key.message} 조각 {post.position + 1}"
+        origin = post.reply_to or post.part
+        where = f"{key.service}:{key.space}/{key.room}/{origin} 조각 {post.position + 1}"
         unknown = Report(
             work=work, event=f"unknown:{post.part}", content=f"게시 여부 확인 필요: {where}"
         )

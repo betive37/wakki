@@ -362,8 +362,9 @@ class Intake:
         if item.channel_id != room or item.guild_id not in (None, self.api.access.guild):
             raise DiscordError(0)
         ref = item.message_reference
-        if item.author.id == self.api.bot and item.nonce is not None and ref and ref.message_id:
-            self.hub.echo(self._source(room, ref.message_id), str(item.nonce), item.id)
+        if item.author.id == self.api.bot and item.nonce is not None:
+            parent = ref.message_id if ref else None
+            self.hub.echo(self._room(room), parent, str(item.nonce), item.id)
             return
         if int(item.id) <= int(self.hub.initial(self._room(room), self._after)):
             return

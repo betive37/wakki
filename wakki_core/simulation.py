@@ -48,7 +48,7 @@ class FakeDiscord:
                 """INSERT INTO accepted(id,payload)
                    VALUES (max(?,?,coalesce((SELECT max(id)+1 FROM accepted),0)),?)
                    RETURNING id,payload""",
-                (clock, int(post.source.message) + 1, post.model_dump_json()),
+                (clock, int(post.floor) + 1, post.model_dump_json()),
             ).fetchall()
             [(message, raw)] = _RECEIPTS.validate_python(row, strict=True)
             if self.generation is not None:

@@ -7,7 +7,7 @@ import pytest
 from pydantic import TypeAdapter
 from typing_extensions import override
 
-from wakki_core.domain import CallId, PartId, Post, Receipt, WorkId
+from wakki_core.domain import Address, CallId, PartId, Post, Receipt, WorkId
 from wakki_core.simulation import manual_ledger as ledger
 from wakki_core.state import Room
 from wakki_core.store import Store
@@ -47,6 +47,7 @@ def test_every_effect_reads_the_same_room_and_original(
         if not scanning:
             hub.finish(scan, "0")
         if deleted:
+            assert isinstance(answered.source, Address)
             hub.stop(answered.source)
         ready = not scanning and not deleted
         assert hub.publishable(post) == ready
@@ -99,7 +100,10 @@ def test_hold_and_release_cover_the_whole_publication(
         assert hub.sendable(posts[0])
         assert hub.shelve(work, posts[held].part)
         if confirmed:
-            hub.echo(posts[0].source, posts[0].nonce, number(DUE + 1))
+            src = posts[0].source
+            assert isinstance(src, Address)
+            room = Room(src.service, src.space, src.room)
+            hub.echo(room, src.message, posts[0].nonce, number(DUE + 1))
         assert hub.deliver(sink) == 0
         assert not any(hub.publishable(p) for p in posts)
         assert hub.release(work, posts[by].part)

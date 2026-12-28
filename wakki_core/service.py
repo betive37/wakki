@@ -29,7 +29,7 @@ from .inspection import Inspector, external
 from .intake import Intake
 from .operator import Operator
 from .reporting import Handler
-from .store import Store, checked_directory
+from .store import Store, checked_directory, saved_folders
 from .transport import Channels
 from .trial import FencedError, Trial, trial
 from .work import Policy, RoomProfile
@@ -78,9 +78,7 @@ class Settings(BaseModel):
         updates: dict[str, object] = {
             "root": root,
             "profile_configs": overlays,
-            "folder_roots": tuple(
-                (path.parent / folder).resolve(strict=preflight) for folder in config.folder_roots
-            ),
+            "folder_roots": tuple((path.parent / root).resolve() for root in config.folder_roots),
             "room_folders": {
                 room: (path.parent / folder).absolute()
                 for room, folder in config.room_folders.items()
@@ -104,41 +102,48 @@ class Settings(BaseModel):
             result.check_workspaces()
         return result
 
-    def _starting_directory(self) -> Path:
+    def _workspace(self) -> tuple[Path, list[tuple[str, Path]]]:
+        """Read the active generation, including pre-directory ledgers, without migrating it."""
         gate = self.root / "gate.db"
         if not gate.exists():
-            return Path.cwd()
+            return Path.cwd(), []
         with closing(sqlite3.connect(gate.as_uri() + "?mode=ro", uri=True)) as control:
-            (generation,) = TypeAdapter(tuple[str]).validate_python(
+            row = TypeAdapter(tuple[str] | None).validate_python(
                 control.execute("SELECT generation FROM grant").fetchone()
             )
-            path = self.root / generation
+            if row is None:
+                return Path.cwd(), []
+            path = self.root / row[0]
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='workspace'").fetchone():
-                    return Path.cwd()
-                (directory,) = TypeAdapter(tuple[str]).validate_python(
-                    db.execute("SELECT directory FROM workspace").fetchone()
-                )
-                return Path(directory)
+                _ = db.execute("BEGIN")
+                return saved_folders(db, configured=bool(self.folder_roots or self.room_folders))
 
     def check_workspaces(self) -> None:
         """Check every configured profile file and effective channel directory offline."""
         if any(not p.is_file() or not os.access(p, os.R_OK) for p in self.profile_configs.values()):
             raise ValueError
+        self.check_folders()
+
+    def check_folders(self) -> None:
+        """Diagnose every unusable binding, not just the defaults for new rooms."""
         try:
-            cwd = self._starting_directory()
+            cwd, saved = self._workspace()
         except sqlite3.Error as exc:
             reason = "Could not read the active workspace"
             raise InvalidFolderError(reason) from exc
         roots = self.folder_roots or (cwd,)
-        if not all(folder.is_dir() for folder in roots):
-            raise ValueError
-        for room in self.access.rooms:
+        errors: list[str] = []
+        for room in sorted(self.access.rooms):
+            saved.append((room, self.room_folders.get(room, cwd)))
+        for room, folder in saved:
             try:
-                _ = checked_directory(self.room_folders.get(room, cwd), roots)
+                _ = checked_directory(folder, roots)
             except ValueError as exc:
-                reason = f"Default folder unavailable or outside allowed roots for channel {room}"
-                raise InvalidFolderError(reason) from exc
+                errors.append(f"Channel {room}: {exc}")
+        if not all(os.access(folder, os.X_OK) and folder.is_dir() for folder in roots):
+            errors.append("Folder root missing or inaccessible")
+        if errors:
+            raise InvalidFolderError("\n".join(dict.fromkeys(errors)))
 
 
 class InvalidFolderError(ValueError):
@@ -298,8 +303,7 @@ class Session:
     async def drive(self, gate: Trial, engine: Engine) -> bool:
         """Process receipts, incoming frames and deadlines even during slow runner calls."""
         hub = engine.hub
-        hub.folder_roots = self.settings.folder_roots
-        hub.room_folders = self.settings.room_folders
+        hub.bind_folders(self.settings.folder_roots, self.settings.room_folders)
         hub.bind_profiles(self.profiles)
         hub.effects.serving = True
         engine.retiring = partial(self.operator.retiring, gate, hub)
@@ -382,6 +386,10 @@ async def serve(settings: Settings, credential: str, stop: asyncio.Event) -> Non
     """Own a single writer independently of the SDK reconnect cycle."""
     if not credential:
         raise ValueError
+    try:
+        settings.check_folders()
+    except InvalidFolderError as exc:
+        _ = sys.stderr.write(f"{exc}\n")
     client = httpx2.AsyncClient(
         base_url=API, headers={"Authorization": f"Bot {credential}"}, trust_env=False, timeout=5
     )

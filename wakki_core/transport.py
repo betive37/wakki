@@ -217,8 +217,8 @@ class Sender:
             item.author.id == self.api.bot
             and item.channel_id == post.source.room
             and item.guild_id in (None, post.source.space)
-            and item.message_reference is not None
-            and item.message_reference.message_id == post.source.message
+            and (item.message_reference.message_id if item.message_reference else None)
+            == post.reply_to
         )
 
     def _unidentified(self, post: Post, item: Message) -> bool:
@@ -229,8 +229,8 @@ class Sender:
         )
 
     def reconcile(self, post: Post) -> Receipt | Literal[False] | None:
-        """A verified original in the page stream proves the read covered the send window."""
-        source = int(post.source.message)
+        """A reply needs its original. A standalone post only needs the full ID range."""
+        source = int(post.floor)
         search = self._searches.setdefault(post.part, _Search(Walk(source)))
         siblings = self._known(post)
         try:
@@ -257,7 +257,8 @@ class Sender:
         except ValidationError:
             return None
         del self._searches[post.part]
-        return False if search.anchored and not search.ambiguous else None
+        covered = post.reply_to is None or search.anchored
+        return False if covered and not search.ambiguous else None
 
     @staticmethod
     def _check(reply: httpx2.Response) -> None:
@@ -316,18 +317,22 @@ class Sender:
             raise DeferredError(1)
 
     def send(self, post: Post) -> Receipt:
-        """Publish precisely one part as a reply. Never fall back to its parent room."""
+        """Publish one part in its assigned room, replying only to genuine originals."""
         source = post.source
         if source.service != "discord" or source.space != self.api.access.guild:
             raise RefusedError(post.part)
-        payload = {
+        payload: dict[str, object] = {
             "content": post.body,
-            "message_reference": {"message_id": source.message, "fail_if_not_exists": True},
             "nonce": post.nonce,
             "enforce_nonce": True,
             "allowed_mentions": _mentions(self.api.access.owner, post.body),
             "components": _components(options(post.part, post.buttons)),
         }
+        if post.reply_to is not None:
+            payload["message_reference"] = {
+                "message_id": post.reply_to,
+                "fail_if_not_exists": True,
+            }
         path = f"channels/{source.room}/messages"
         permit = partial(self._permit, post)
         try:

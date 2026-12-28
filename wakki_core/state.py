@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter
 
+from . import notices
 from .domain import Address, CallId, Letter, PartId, Post, Report, WorkId
 from .effects import Effects
 from .requests import fingerprint
@@ -124,7 +125,7 @@ class State:
         with self._write() as db:
             return bool(
                 db.execute(
-                    """INSERT INTO refresh SELECT request_id FROM request
+                    """INSERT INTO refresh SELECT request_id FROM owner_input
                    WHERE (service,space,room,message)=(?,?,?,?)
                    ON CONFLICT(request_id) DO UPDATE SET request_id=excluded.request_id""",
                     (key.service, key.space, key.room, key.message),
@@ -230,9 +231,11 @@ class State:
             )
             _ = db.execute(
                 """INSERT INTO stopped SELECT service,space,room,message FROM request
-                   WHERE (service,space,room)=(?,?,?) ON CONFLICT DO NOTHING""",
+                   WHERE (service,space,room)=(?,?,?) AND message IS NOT NULL
+                   ON CONFLICT DO NOTHING""",
                 room.keys,
             )
+            notices.forward_blocked(db)
             _ = db.execute(
                 """UPDATE boundary SET started=NULL,ticket=NULL,retry=0
                    WHERE (service,space,room)=(?,?,?)""",
@@ -246,7 +249,7 @@ class State:
     def unfinished(self, room: Room) -> Iterator[Letter]:
         """Recheck unsent originals, including those already behind the cursor."""
         rows = self._db.execute(
-            """SELECT letter FROM request r WHERE (service,space,room)=(?,?,?)
+            """SELECT letter FROM owner_input r WHERE (service,space,room)=(?,?,?)
                AND NOT EXISTS (SELECT 1 FROM stopped s WHERE
                (s.service,s.space,s.room,s.message)=(r.service,r.space,r.room,r.message))
                AND (r.request_id IN (SELECT request_id FROM refresh) OR NOT EXISTS (
@@ -265,12 +268,13 @@ class State:
         key = (source.service, source.space, source.room, source.message)
         with self._write() as db:
             _ = db.execute("INSERT INTO stopped VALUES (?,?,?,?) ON CONFLICT DO NOTHING", key)
+            notices.forward_blocked(db)
 
     def cancelling(self) -> Iterator[CallId]:
         """A stopped source still owns its session until the runner confirms exit."""
         rows = self._db.execute(
-            """SELECT call_id FROM invocation JOIN request USING(request_id)
-               JOIN stopped USING(service,space,room,message) WHERE phase='running'"""
+            """SELECT call_id FROM invocation JOIN standing USING(request_id)
+               WHERE phase='running' AND NOT alive"""
         ).fetchall()
         for (call,) in _STRINGS.validate_python(rows):
             yield CallId(call)
@@ -281,8 +285,8 @@ class State:
             return bool(
                 db.execute(
                     """UPDATE invocation SET phase='replaced' WHERE phase='running'
-                       AND call_id=? AND request_id IN (SELECT request_id FROM request
-                       JOIN stopped USING(service,space,room,message))""",
+                       AND call_id=? AND request_id IN (SELECT request_id FROM standing
+                       WHERE NOT alive)""",
                     (call,),
                 ).rowcount
             )
@@ -325,7 +329,8 @@ class State:
                      (phase='answered' OR EXISTS (SELECT 1 FROM dispatch WHERE call_id=i.call_id)
                       OR (phase='running' AND w.work_id IN (
                           SELECT work_id FROM policy WHERE config->>'$.manual'=1))))
-                   FROM request r JOIN work w USING(session_id) LEFT JOIN changed USING(request_id)
+                   FROM owner_input r JOIN work w USING(session_id)
+                   LEFT JOIN changed USING(request_id)
                    WHERE (r.service,r.space,r.room,r.message)=(?,?,?,?)""",
                 (key.service, key.space, key.room, key.message),
             ).fetchall()
@@ -343,6 +348,7 @@ class State:
                     "UPDATE request SET letter=? WHERE request_id=?",
                     (letter.model_dump_json(), request),
                 )
+                notices.prioritize(db, request)
             else:
                 _ = db.execute(
                     """INSERT INTO changed VALUES (?,?) ON CONFLICT(request_id)
@@ -359,23 +365,24 @@ class State:
                 )
             return True
 
-    def echo(self, source: Address, nonce: str, message: str) -> None:
+    def echo(self, room: Room, parent: str | None, nonce: str, message: str) -> None:
         """Bind the bot's own create event to the exact pending part and parent."""
         with self._write() as db:
             _ = db.execute(
                 """INSERT INTO proof SELECT part_id,? FROM part JOIN route USING(batch_id)
                    JOIN request USING(request_id) WHERE issued=1 AND substr(part_id,1,24)=?
-                   AND (service,space,room,message)=(?,?,?,?) ON CONFLICT DO NOTHING""",
-                (message, nonce, source.service, source.space, source.room, source.message),
+                   AND (service,space,room)=(?,?,?) AND message IS ? ON CONFLICT DO NOTHING""",
+                (message, nonce, *room.keys, parent),
             )
 
     def known(self, post: Post) -> frozenset[str]:
-        """Already confirmed sibling IDs are not evidence about this part."""
+        """Exclude receipts for other parts in this room, regardless of reply parent."""
         key = post.source
         rows = self._db.execute(
-            """SELECT posted FROM part JOIN route USING(batch_id) JOIN request USING(request_id)
-               WHERE posted IS NOT NULL AND (service,space,room,message)=(?,?,?,?)""",
-            (key.service, key.space, key.room, key.message),
+            """SELECT p.message FROM proof p JOIN part USING(part_id)
+               JOIN route USING(batch_id) JOIN request r USING(request_id)
+               WHERE (r.service,r.space,r.room)=(?,?,?) AND p.part_id<>?""",
+            (key.service, key.space, key.room, post.part),
         ).fetchall()
         return frozenset(message for (message,) in _STRINGS.validate_python(rows))
 

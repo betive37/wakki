@@ -58,7 +58,9 @@ class View(BaseModel):
     phase: str
     online: bool
     draining: bool
-    calls: list[tuple[str, str, str, str, str, str | None, str | None, str | None, str | None]]
+    calls: list[
+        tuple[str, str, str, str, str | None, str | None, str | None, str | None, str | None]
+    ]
     parts: list[tuple[str, str, str, str | None, int, int, float]]
     cards: list[dict[str, JsonValue]]
     clicks: list[tuple[str, str, str]]

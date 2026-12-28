@@ -36,7 +36,7 @@ async def test_bidirectional_switch_new_and_overlapping_messages(tmp_path: Path)
             gate.feed(source(index))
             assert await gate.operate(side, POLICY, EXE, transfer=switched) == expected
             side = expected
-            assert sorted(r.post.source.message for r in gate.receiver.history()) == [
+            assert sorted(r.post.reply_to or "" for r in gate.receiver.history()) == [
                 str(FIRST + i) for i in range(index)
             ]
             with pytest.raises(FencedError), gate.writer(opposite(side), POLICY):
