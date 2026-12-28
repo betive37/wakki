@@ -1,0 +1,733 @@
+"""Single writer for all persistent changes, including the public send boundary."""
+
+import sqlite3
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
+from fcntl import LOCK_EX, LOCK_NB, flock
+from functools import partial
+from pathlib import Path
+from time import time
+from typing import Final, Literal
+from uuid import uuid4
+
+from pydantic import TypeAdapter
+
+from . import reporting
+from .agenda import Agenda
+from .database import Database
+from .domain import (
+    Answer,
+    Assignment,
+    CallId,
+    DeferredError,
+    Job,
+    Letter,
+    PartId,
+    Post,
+    ReadDeferredError,
+    Receipt,
+    RefusedError,
+    Report,
+    RequestId,
+    SessionId,
+    Sink,
+    Upload,
+    WorkId,
+)
+from .inspection import Check, Inspector
+from .work import Policy
+
+_VERSION: Final = 13
+_FILES: Final = TypeAdapter(tuple[Upload, ...])
+_EXPIRY: Final = 5
+_STRINGS: Final = TypeAdapter(list[tuple[str]])
+_JOB: Final = TypeAdapter(tuple[str, str, str, str, str, str])
+_POSTS: Final = TypeAdapter(list[tuple[str, str, int, str, int, str, str, str, int]])
+
+
+class IncompatibleDatabaseError(RuntimeError):
+    """The ledger must not guess how to write a different schema."""
+
+
+class ConflictingReceiptError(RuntimeError):
+    """A messenger returned evidence for a different destination or payload."""
+
+
+def _id() -> str:
+    return uuid4().hex
+
+
+@contextmanager
+def ledger(
+    path: Path, *, policy: Policy | Literal["manual"] | None = None
+) -> Generator["Store", None, None]:
+    """Own the send right for this file across commits and external calls."""
+    path = path.resolve()
+    with path.with_suffix(path.suffix + ".lock").open("ab") as guard:
+        flock(guard, LOCK_EX | LOCK_NB)
+        with closing(
+            sqlite3.connect(path, isolation_level=None, timeout=0.05, factory=Database)
+        ) as db:
+            _ = db.execute("PRAGMA foreign_keys=ON")
+            _ = db.execute("PRAGMA synchronous=FULL")
+            version = TypeAdapter(tuple[int]).validate_python(
+                db.execute("PRAGMA user_version").fetchone(), strict=True
+            )[0]
+            if version not in range(_VERSION + 1):
+                raise IncompatibleDatabaseError(version)
+            mode = TypeAdapter(tuple[str]).validate_python(
+                db.execute("PRAGMA journal_mode=WAL").fetchone()
+            )
+            if mode != ("wal",):
+                raise IncompatibleDatabaseError(mode)
+            if version == 0:
+                schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+                _ = db.executescript(schema)
+            if 0 < version < _VERSION:
+                backup = path.with_name(f"{path.name}.{_id()}.v{version}")
+                with closing(sqlite3.connect(backup)) as copy:
+                    db.backup(copy)
+            config = (
+                '{"manual":true}'
+                if policy == "manual"
+                else (policy or Policy.load("general")).model_dump_json()
+            )
+            db.create_function("initial_policy", 0, lambda: config)
+            for step in range(max(version, 1) + 1, _VERSION + 1):
+                script = Path(__file__).with_name(f"v{step}.sql").read_text(encoding="utf-8")
+                _ = db.executescript(script)
+            yield Store(db)
+
+
+class Store(Agenda):
+    """Changes relational facts; no separate mutable status snapshot."""
+
+    def gate_warning(self) -> None:
+        """Record a distinct lock episode without cancelling the writer's transaction."""
+        with self._write() as db:
+            _ = db.execute(
+                "INSERT INTO warning VALUES (?,?)", (f"gate:{_id()}", "gate.db 잠금 해제 대기 중")
+            )
+
+    def fault(self, key: str, kind: str, *, hold: bool = False) -> None:
+        """An unexpected item failure is never a negative delivery receipt."""
+        self._db.rollback()
+        with self._write() as db:
+            _ = db.execute(
+                "INSERT INTO warning VALUES (?,?) ON CONFLICT DO NOTHING",
+                (f"fault:{key}", f"{key}: {kind} — 처리 확인 필요"),
+            )
+            if hold and key.startswith("post:"):
+                _ = db.execute(
+                    "UPDATE part SET held=1 WHERE part_id=? AND posted IS NULL",
+                    (key.removeprefix("post:"),),
+                )
+
+    def edit_target(self, part: PartId) -> tuple[str, str, WorkId]:
+        """Only a directly receipted part can be edited."""
+        rows = self._db.execute(
+            """SELECT r.room,p.posted,w.work_id FROM part p JOIN route USING(batch_id)
+               JOIN request r USING(request_id) JOIN work w ON w.session_id=r.session_id
+               WHERE p.part_id=? AND p.posted IS NOT NULL""",
+            (part,),
+        ).fetchall()
+        if not rows:
+            raise LookupError(part)
+        [(room, message, work)] = TypeAdapter(list[tuple[str, str, str]]).validate_python(rows)
+        return room, message, WorkId(work)
+
+    def reachable(self, part: PartId) -> bool:
+        """An existing answer can be corrected after its original is deleted, not during a gap."""
+        row = TypeAdapter(tuple[int] | None).validate_python(
+            self._db.execute(
+                """SELECT checked FROM part JOIN route USING(batch_id)
+                   JOIN standing USING(request_id) WHERE part_id=?""",
+                (part,),
+            ).fetchone()
+        )
+        if row is None:
+            raise LookupError(part)
+        return bool(row[0])
+
+    def edited(self, part: PartId, message: str, content: str) -> None:
+        """A delayed response can only update its original publication."""
+        with self._write() as db:
+            if not db.execute(
+                "UPDATE part SET body=? WHERE part_id=? AND posted=?", (content, part, message)
+            ).rowcount:
+                raise ConflictingReceiptError(part)
+
+    def recheck(self, work: WorkId, part: PartId) -> bool:
+        """Request a receipt lookup; never clear the send marker or operator hold."""
+        with self._write() as db:
+            return bool(
+                db.execute(
+                    """UPDATE part SET retry=limited WHERE part_id=? AND held=0 AND issued=1
+                   AND posted IS NULL AND batch_id IN (SELECT batch_id FROM route
+                   JOIN work USING(session_id) WHERE work_id=?)""",
+                    (part, work),
+                ).rowcount
+            )
+
+    def references(self) -> dict[str, object]:
+        """Expose the direct numbers an operator needs without exporting conversation bodies."""
+        calls = self._db.execute("""SELECT r.request_id,work_id,r.session_id,r.room,r.message,
+            i.call_id,i.phase,i.model,d.previous FROM request r JOIN work USING(session_id)
+            LEFT JOIN invocation i USING(request_id,session_id) LEFT JOIN dispatch d USING(call_id)
+            ORDER BY r.rowid,i.rowid""").fetchall()
+        parts = self._db.execute("""SELECT request_id,part_id,batch_id,posted,issued,held,retry
+            FROM part JOIN route USING(batch_id) ORDER BY part.rowid""").fetchall()
+        return {
+            "calls": TypeAdapter(list[tuple[str | None, ...]]).validate_python(calls),
+            "parts": TypeAdapter(
+                list[tuple[str, str, str, str | None, int, int, float]]
+            ).validate_python(parts),
+        }
+
+    def receive(self, letter: Letter, *, initial: Policy | None = None) -> RequestId:
+        """Bind a verified original once, even when a redelivery has changed content."""
+        key = letter.source
+        room = (key.service, key.space, key.room)
+        with self._write() as db:
+            previous = _STRINGS.validate_python(
+                db.execute(
+                    """SELECT request_id FROM request
+                       WHERE service=? AND space=? AND room=? AND message=?""",
+                    (*room, key.message),
+                ).fetchall()
+            )
+            if previous:
+                return RequestId(previous[0][0])
+            route = (*room, letter.conversation)
+            _ = db.execute(
+                """INSERT INTO work(work_id,session_id,service,space,room,conversation)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(service,space,room,conversation) DO NOTHING""",
+                (_id(), _id(), *route),
+            )
+            _ = db.execute(
+                """INSERT INTO policy SELECT work_id,coalesce(?,initial_policy()) FROM work
+                   WHERE service=? AND space=? AND room=? AND conversation=?
+                   ON CONFLICT(work_id) DO NOTHING""",
+                (initial.model_dump_json() if initial is not None else None, *route),
+            )
+            request = RequestId(_id())
+            _ = db.execute(
+                """INSERT INTO request(request_id,session_id,letter)
+                   SELECT ?,session_id,? FROM work
+                   WHERE service=? AND space=? AND room=? AND conversation=?""",
+                (request, letter.model_dump_json(), *route),
+            )
+            return request
+
+    def _job(self, call: CallId) -> Job | None:
+        rows = self._db.execute(
+            """SELECT request_id,work_id,session_id,call_id,model,letter
+               FROM invocation JOIN request USING(request_id,session_id) JOIN work USING(session_id)
+               WHERE call_id=? AND phase <> 'replaced'""",
+            (call,),
+        ).fetchall()
+        if not rows:
+            return None
+        request, work, session, invocation, model, raw = _JOB.validate_python(rows[0], strict=True)
+        identity = Assignment(
+            request=RequestId(request),
+            work=WorkId(work),
+            session=SessionId(session),
+            call=CallId(invocation),
+            model=model,
+        )
+        return Job(identity, Letter.model_validate_json(raw))
+
+    def claim(self, model: str | None = None, *, target: RequestId | None = None) -> Job | None:
+        """Pick a queued request only if its directly bound session is idle."""
+        with self._write() as db:
+            selected = self._select(model, target)
+            if selected is None:
+                return None
+            request, chosen = selected
+            call = CallId(_id())
+            result = db.execute(
+                """INSERT INTO invocation SELECT ?, r.request_id, r.session_id, ?, 'running'
+                   FROM pending r WHERE r.request_id=?""",
+                (call, chosen, request),
+            )
+            return self._job(call) if result.rowcount else None
+
+    def can_open(self, call: CallId, now: float) -> bool:
+        """Only a still-runnable and definitely unsent reservation may open."""
+        return (
+            self._db.execute(
+                """SELECT 1 FROM invocation i JOIN runnable USING(request_id,session_id)
+               LEFT JOIN opening o USING(call_id) WHERE i.call_id=? AND i.phase='running'
+               AND NOT EXISTS(SELECT 1 FROM dispatch WHERE call_id=i.call_id)
+               AND (o.call_id IS NULL OR (o.retry<=?))""",
+                (call, now),
+            ).fetchone()
+            is not None
+        )
+
+    def opening_failed(self, call: CallId, now: float) -> int:
+        """Persist a backoff only if the original was never issued."""
+        with self._write() as db:
+            row = TypeAdapter(tuple[int] | None).validate_python(
+                db.execute(
+                    """INSERT INTO opening SELECT call_id,1,?+1 FROM invocation i WHERE call_id=?
+                   AND phase='running'
+                   AND NOT EXISTS(SELECT 1 FROM dispatch WHERE call_id=i.call_id)
+                   ON CONFLICT(call_id) DO UPDATE SET failures=min(4,failures+1),
+                   retry=?+CASE WHEN failures>=3 THEN 60 ELSE (1<<failures) END
+                   RETURNING failures""",
+                    (now, call, now),
+                ).fetchone()
+            )
+            return row[0] if row else 0
+
+    def resume_opening(self, call: CallId) -> bool:
+        """One manual retry budget, only after the unsent attempt budget was exhausted."""
+        with self._write() as db:
+            return bool(
+                db.execute(
+                    """DELETE FROM opening WHERE call_id=? AND failures=4 AND call_id IN
+                   (SELECT call_id FROM invocation JOIN runnable USING(request_id,session_id)
+                    WHERE phase='running' AND NOT EXISTS
+                    (SELECT 1 FROM dispatch d WHERE d.call_id=invocation.call_id))""",
+                    (call,),
+                ).rowcount
+            )
+
+    def due_openings(self, now: float) -> Iterator[Job]:
+        """Do not wait for the periodic provider check to retry a failed launch."""
+        rows = self._db.execute(
+            """SELECT call_id FROM invocation i LEFT JOIN opening o USING(call_id)
+               WHERE phase='running' AND NOT EXISTS (SELECT 1 FROM dispatch d
+               WHERE d.call_id=i.call_id) AND (o.call_id IS NULL OR (retry<=?))""",
+            (now,),
+        ).fetchall()
+        for (call,) in _STRINGS.validate_python(rows):
+            if job := self._job(CallId(call)):
+                yield job
+
+    def running(self) -> Iterator[Job]:
+        """Return committed calls for reconciliation, never a new invocation."""
+        for (call,) in _STRINGS.validate_python(
+            self._db.execute("""SELECT call_id FROM invocation JOIN runnable USING(request_id)
+                   WHERE phase='running'""").fetchall()
+        ):
+            job = self._job(CallId(call))
+            if job is not None:
+                yield job
+
+    def dispatch_job(self, identity: Assignment, file: Path, pid: int) -> Job | None:
+        """The dispatch commit freezes the latest original, not the earlier reservation."""
+        with self._write():
+            if not self.effects.admit() or not self.issue(identity, file, pid):
+                return None
+            return self._job(identity.call)
+
+    def replace(self, previous: Assignment, model: str) -> Job | None:
+        """Fence the confirmed stopped invocation before issuing a replacement."""
+        with self._write() as db:
+            job = self._job(previous.call)
+            if job is None or job.identity != previous or self.managed(previous.work):
+                return None
+            changed = db.execute(
+                """UPDATE invocation SET phase='replaced' WHERE call_id=? AND phase='running'
+                   AND request_id IN (SELECT request_id FROM runnable)""",
+                (previous.call,),
+            )
+            if not changed.rowcount:
+                return None
+            call = CallId(_id())
+            _ = db.execute(
+                "INSERT INTO invocation VALUES (?,?,?,?,'running')",
+                (call, previous.request, previous.session, model),
+            )
+            return self._job(call)
+
+    def answer(self, answer: Answer) -> bool:
+        """Accept exactly one complete result from the current assigned runner."""
+        identity = answer.identity
+        with self._write() as db:
+            job = self._job(identity.call)
+            if job is None or job.identity != identity:
+                return False
+            if self.managed(identity.work) and not self._approved(answer):
+                return False
+            changed = db.execute(
+                """UPDATE invocation SET phase='answered' WHERE call_id=? AND phase='running'
+                   AND request_id NOT IN (SELECT r.request_id FROM request r JOIN stopped s
+                   USING(service,space,room,message))""",
+                (identity.call,),
+            )
+            if not changed.rowcount:
+                parts = self._parts(identity.call)
+                return bool(parts) and (
+                    tuple(p.body for p in parts) == answer.parts
+                    and parts[-1].files == answer.files
+                    and parts[-1].buttons == answer.buttons
+                )
+            _ = db.execute(
+                "INSERT INTO publication(batch_id,request_id,call_id) VALUES (?,?,?)",
+                (identity.call, identity.request, identity.call),
+            )
+            for n, body in enumerate(answer.parts):
+                part = _id()
+                last = n == len(answer.parts) - 1
+                files = _FILES.dump_json(answer.files if last else ()).decode()
+                _ = db.execute(
+                    "INSERT INTO part(part_id,batch_id,position,body,files) VALUES (?,?,?,?,?)",
+                    (part, identity.call, n, body, files),
+                )
+                if last:
+                    reporting.choices(db, part, answer.buttons)
+            return True
+
+    def progress(self, item: reporting.Progress, *, handler: reporting.Handler) -> str:
+        """The hub supplies the configured handler, never the work session."""
+        with self._write() as db:
+            return reporting.submit(db, item, handler)
+
+    def forward(self, lead: reporting.Lead) -> int:
+        """Retry unconfirmed private reports on each pass without holding a write transaction."""
+        accepted = 0
+        for envelope in reporting.pending(self._db):
+            try:
+                receipt = lead(envelope)
+            except OSError:
+                continue
+            if receipt == envelope.number:
+                with self._write() as db:
+                    accepted += db.execute(
+                        "INSERT INTO lead_receipt(report_id) VALUES (?) ON CONFLICT DO NOTHING",
+                        (receipt,),
+                    ).rowcount
+        return accepted
+
+    def report(self, report: Report) -> None:
+        """Keep private events out of the public delivery relation."""
+        with self._write() as db:
+            self._record(db, report)
+
+    def private_pending(self) -> Iterator[tuple[str, str]]:
+        """Keep scan warnings and alarm deliveries distinct from public progress."""
+        rows = self._db.execute("""WITH events(number,body) AS (
+            SELECT json_array('work',work_id,event),report FROM inbox
+            UNION ALL SELECT json_array('scan',ticket),json_object('warning',content) FROM warning)
+            SELECT number,body FROM events WHERE number NOT IN (
+                SELECT number FROM private_receipt)""").fetchall()
+        yield from TypeAdapter(list[tuple[str, str]]).validate_python(rows)
+
+    def ack_private(self, number: str) -> None:
+        """The lead mailbox has committed this exact private event."""
+        with self._write() as db:
+            _ = db.execute("INSERT OR IGNORE INTO private_receipt VALUES (?)", (number,))
+
+    def inbox(self) -> Iterator[Report]:
+        """Read the private event history for the lead session."""
+        for (raw,) in _STRINGS.validate_python(
+            self._db.execute("SELECT report FROM inbox ORDER BY rowid").fetchall()
+        ):
+            yield Report.model_validate_json(raw)
+
+    def _post(self, source: Letter, part: str, pos: int, body: str, files: str) -> Post:
+        codes = self._db.execute(
+            "SELECT label FROM button WHERE part_id=? ORDER BY rowid", (part,)
+        ).fetchall()
+        return Post(
+            source=source.source,
+            part=PartId(part),
+            position=pos,
+            body=body,
+            files=_FILES.validate_json(files),
+            buttons=tuple(code for (code,) in _STRINGS.validate_python(codes)),
+        )
+
+    def _parts(self, call: CallId) -> tuple[Post, ...]:
+        rows = self._db.execute(
+            """SELECT letter,part_id,position,body,files FROM part JOIN route USING(batch_id)
+               JOIN request USING(request_id) WHERE batch_id=? ORDER BY position""",
+            (call,),
+        ).fetchall()
+        data = TypeAdapter(list[tuple[str, str, int, str, str]]).validate_python(rows)
+        return tuple(
+            self._post(Letter.model_validate_json(raw), part, pos, body, files)
+            for raw, part, pos, body, files in data
+        )
+
+    def _outgoing(self) -> Iterator[tuple[Post, bool, WorkId, CallId, bool]]:
+        rows = self._db.execute(
+            """WITH queue AS (
+                   SELECT p.rowid AS ordinal, p.part_id, i.request_id,
+                          row_number() OVER (PARTITION BY i.session_id ORDER BY p.rowid) AS place
+                   FROM part p JOIN route i USING(batch_id) JOIN sendable USING(batch_id)
+                   JOIN runnable r ON i.request_id=r.request_id
+                   JOIN pending_batch USING(batch_id) WHERE p.posted IS NULL
+               )
+               SELECT letter,part_id,position,body,issued,work_id,files,batch_id,inspect FROM queue
+               JOIN part USING(part_id) JOIN request USING(request_id) JOIN work USING(session_id)
+               WHERE place=1 AND max(retry,limited)<=?
+               ORDER BY ordinal""",
+            (time(),),
+        ).fetchall()
+        for raw, part, pos, body, issued, work, files, call, inspect in _POSTS.validate_python(
+            rows
+        ):
+            post = self._post(Letter.model_validate_json(raw), part, pos, body, files)
+            yield post, bool(issued), WorkId(work), CallId(call), bool(inspect)
+
+    def _inspect(self, inspector: Inspector, call: CallId) -> None:
+        if not self.effects.admit():
+            return
+        with self._write() as db:
+            new = db.execute(
+                "INSERT INTO inspection(batch_id,deadline) VALUES (?,?) ON CONFLICT DO NOTHING",
+                (call, time() + _EXPIRY),
+            )
+        if new.rowcount:
+            try:
+                inspector.submit(
+                    Check(call, self._parts(call)), self.effects, partial(self._inspectable, call)
+                )
+            except RuntimeError:
+                self._finish_check(call, "점검 시작 실패")
+
+    def _inspectable(self, call: CallId) -> bool:
+        return (
+            self.effects.admit()
+            and self._db.execute(
+                "SELECT 1 FROM route JOIN runnable USING(request_id) WHERE batch_id=?", (call,)
+            ).fetchone()
+            is not None
+        )
+
+    def _finish_check(self, call: CallId, notice: str | None, at: float = 0) -> None:
+        with self._write() as db:
+            changed = db.execute(
+                """UPDATE inspection SET finished=1
+                   WHERE batch_id=? AND finished=0 AND deadline>=?""",
+                (call, at),
+            )
+            if changed.rowcount and notice:
+                rows = db.execute(
+                    "SELECT work_id FROM route JOIN work USING(session_id) WHERE batch_id=?",
+                    (call,),
+                ).fetchall()
+                [(work,)] = _STRINGS.validate_python(rows)
+                self._record(db, Report(work=WorkId(work), event=f"check:{call}", content=notice))
+
+    def collect(self, inspector: Inspector | None) -> None:
+        """Collect private check results and expire abandoned work even after a restart."""
+        if inspector is not None:
+            for key, message, at in inspector.results():
+                self._finish_check(key, message, at)
+        rows = self._db.execute(
+            "SELECT batch_id FROM inspection WHERE deadline<=? AND finished=0", (time(),)
+        ).fetchall()
+        for (call,) in _STRINGS.validate_python(rows):
+            self._finish_check(CallId(call), "점검 무응답")
+
+    def _confirm(self, post: Post, receipt: Receipt) -> None:
+        if receipt.post != post:
+            raise ConflictingReceiptError(post.part)
+        with self._write() as db:
+            _ = db.executemany(
+                "INSERT INTO proof VALUES (?,?) ON CONFLICT DO NOTHING",
+                ((post.part, message) for message in (receipt.message, *receipt.duplicates)),
+            )
+
+    def _local_receipt(self, post: Post) -> Receipt | None:
+        rows = self._db.execute(
+            "SELECT posted FROM part WHERE part_id=? AND posted IS NOT NULL", (post.part,)
+        ).fetchall()
+        return Receipt(post=post, message=_STRINGS.validate_python(rows)[0][0]) if rows else None
+
+    def _evidence(self, sink: Sink, post: Post) -> Receipt | Literal[False] | None:
+        if known := self._local_receipt(post):
+            return known
+        evidence = sink.reconcile(post)
+        # A Gateway receipt committed during the read supersedes its stale negative.
+        with self._write():
+            return evidence or self._local_receipt(post) or evidence
+
+    def publishable(self, post: Post) -> bool:
+        """Every write for this part, including reopening its thread, needs the same facts."""
+        return (
+            self._db.execute(
+                "SELECT 1 FROM publishable JOIN part USING(part_id) WHERE part_id=? AND limited<=?",
+                (post.part, time()),
+            ).fetchone()
+            is not None
+        )
+
+    def sendable(self, post: Post) -> bool:
+        """Authorize this part after the last room lookup, in one writer transaction."""
+        with self._write() as db:
+            return bool(
+                db.execute(
+                    """UPDATE part SET issued=1 WHERE part_id=? AND limited<=?
+                       AND part_id IN (SELECT part_id FROM publishable)""",
+                    (post.part, time()),
+                ).rowcount
+            )
+
+    def _settle_stopped(self, sink: Sink) -> None:
+        rows = self._db.execute(
+            """SELECT letter,part_id,position,body,files FROM part JOIN route USING(batch_id)
+               JOIN request USING(request_id) JOIN stopped USING(service,space,room,message)
+               WHERE issued=1 AND held=0 AND posted IS NULL AND retry<=?""",
+            (time(),),
+        ).fetchall()
+        data = TypeAdapter(list[tuple[str, str, int, str, str]]).validate_python(rows)
+        for raw, part, pos, body, files in data:
+            post = self._post(Letter.model_validate_json(raw), part, pos, body, files)
+            _ = self.effects.submit(f"post:{part}", partial(self._settle_one, sink, post))
+
+    def _settle_one(self, sink: Sink, post: Post) -> None:
+        try:
+            evidence = self._evidence(sink, post)
+        except ReadDeferredError as exc:
+            self._defer_read(post, exc.seconds, limited=True)
+            return
+        except RefusedError:
+            evidence = False
+        except (ConnectionError, TimeoutError):
+            evidence = None
+        if evidence is False:
+            with self._write() as db:
+                _ = db.execute(
+                    "UPDATE part SET held=1 WHERE part_id=? AND issued=1 AND posted IS NULL",
+                    (post.part,),
+                )
+        elif evidence is not None:
+            self._confirm(post, evidence)
+        else:
+            self._defer_read(post, 60)
+
+    def _defer_read(self, post: Post, seconds: float, *, limited: bool = False) -> None:
+        with self._write() as db:
+            until = time() + seconds
+            _ = db.execute(
+                """UPDATE part SET retry=max(retry,?),limited=max(limited,?)
+                   WHERE part_id=? AND posted IS NULL""",
+                (until, until if limited else 0, post.part),
+            )
+
+    def _unknown(self, post: Post, report: Report) -> None:
+        with self._write() as db:
+            _ = db.execute(
+                """INSERT INTO attempt VALUES (?,1)
+                ON CONFLICT(part_id) DO UPDATE SET failures=min(6,failures+1)""",
+                (post.part,),
+            )
+            _ = db.execute(
+                """UPDATE part SET retry=max(retry,?+min(60,1 << (
+                SELECT failures FROM attempt WHERE part_id=?))) WHERE part_id=?""",
+                (time(), post.part, post.part),
+            )
+            self._record(db, report)
+
+    def _lost(self, sink: Sink, post: Post) -> Receipt | Literal[False] | None:
+        try:
+            return self._evidence(sink, post) or None
+        except (ConnectionError, TimeoutError):
+            return None
+
+    def _dispatch(
+        self, sink: Sink, post: Post, *, started: bool
+    ) -> Receipt | Literal[False] | None:
+        if started:
+            evidence = self._evidence(sink, post)
+            if evidence is not False:
+                return evidence
+            with self._write() as db:
+                if db.execute(
+                    """UPDATE part SET held=1 WHERE part_id=? AND position=0
+                       AND posted IS NULL AND held=0
+                       AND batch_id IN (SELECT tick_id FROM tick JOIN alarm USING(alarm_id)
+                                        WHERE cancelled
+                                           OR fulfilled_by IS NOT NULL)""",
+                    (post.part,),
+                ).rowcount:
+                    return False
+                if not db.execute(
+                    """SELECT 1 FROM part JOIN pending_batch USING(batch_id)
+                       WHERE part_id=? AND posted IS NULL""",
+                    (post.part,),
+                ).fetchone():
+                    return False
+        elif not self.effects.serving:
+            with self._write() as db:
+                _ = db.execute("UPDATE part SET issued=1 WHERE part_id=?", (post.part,))
+        return sink.send(post)
+
+    def _pending(self, part: PartId) -> bool:
+        return (
+            self._db.execute(
+                """SELECT 1 FROM part JOIN pending_batch USING(batch_id)
+               WHERE part_id=? AND posted IS NULL AND limited<=?""",
+                (part, time()),
+            ).fetchone()
+            is not None
+        )
+
+    def _advance(self, sink: Sink, post: Post, work: WorkId, *, started: bool) -> bool:
+        self.effects.guard(partial(self._pending, post.part))
+        key = post.source
+        where = f"{key.service}:{key.space}/{key.room}/{key.message} 조각 {post.position + 1}"
+        unknown = Report(
+            work=work, event=f"unknown:{post.part}", content=f"게시 여부 확인 필요: {where}"
+        )
+        try:
+            try:
+                receipt = self._dispatch(sink, post, started=started)
+            except (ConnectionError, TimeoutError):
+                receipt = None if started else self._lost(sink, post)
+        except RefusedError:
+            notice = Report(work=work, event=f"refused:{post.part}", content=f"게시 거부: {where}")
+            with self._write() as db:
+                _ = db.execute(
+                    "UPDATE part SET held=1 WHERE part_id=? AND posted IS NULL",
+                    (post.part,),
+                )
+                self._record(db, notice)
+            return True
+        except ReadDeferredError as exc:
+            # The search resumes where it stopped, so a rate limit is not a failed search.
+            with self._write() as db:
+                self._defer_read(post, max(1, exc.seconds), limited=True)
+                self._record(db, unknown)
+            return False
+        except DeferredError as exc:
+            with self._write() as db:
+                self._defer_read(post, exc.seconds, limited=exc.limited)
+                self._record(
+                    db,
+                    Report(
+                        work=work,
+                        event=f"deferred:{post.part}",
+                        content=f"게시 재시도 대기: {where}",
+                    ),
+                )
+            return False
+        if receipt is False:
+            return False
+        if receipt is None:
+            self._unknown(post, unknown)
+            return False
+        self._confirm(post, receipt)
+        return True
+
+    def deliver(self, sink: Sink, inspector: Inspector | None = None) -> int:
+        """Count advanced queues (posted or held), not accepted messages."""
+        self.collect(inspector)
+        self._settle_stopped(sink)
+        advanced = 0
+        for post, started, work, call, selected in self._outgoing():
+            if selected and post.position == 0 and not started and inspector is not None:
+                self._inspect(inspector, call)
+            moved = self.effects.submit(
+                f"post:{post.part}", partial(self._advance, sink, post, work, started=started)
+            )
+            advanced += int(bool(moved))
+        return advanced

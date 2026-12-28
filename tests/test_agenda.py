@@ -1,0 +1,438 @@
+"""Exercise the public and private consequences, not the shape of SQL."""
+
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from itertools import product
+from pathlib import Path
+from time import time
+from typing import Final, Literal
+
+import pytest
+from pydantic import TypeAdapter
+from typing_extensions import override
+
+from wakki_core.agenda import Alarm
+from wakki_core.board import Card, snapshot
+from wakki_core.domain import (
+    Address,
+    Answer,
+    Job,
+    Letter,
+    Post,
+    Receipt,
+    RefusedError,
+    Report,
+    WorkId,
+    options,
+)
+from wakki_core.remote import Ticket
+from wakki_core.simulation import manual_ledger as ledger
+from wakki_core.simulation import peer
+from wakki_core.state import Room
+from wakki_core.store import Store
+
+DUE: Final = 1800000000
+
+
+def number(when: int) -> str:
+    return str((when - 1420070400) * 1000 << 22)
+
+
+def original(when: int, room: str = "222", owner: str = "333") -> Letter:
+    key = Address(service="discord", space="111", room=room, message=number(when))
+    return Letter(source=key, author=owner, conversation=room, content="일반 글")
+
+
+class RoomPeer:
+    def __init__(self, when: int = DUE - 5) -> None:
+        self.when: int = when
+        self.sent: list[Receipt] = []
+
+    def send(self, post: Post) -> Receipt:
+        accepted = Receipt(post=post, message=number(self.when))
+        self.sent.append(accepted)
+        self.when += 1
+        return accepted
+
+    def reconcile(self, post: Post) -> Receipt | Literal[False]:
+        for receipt in self.sent:
+            if receipt.post == post:
+                return receipt
+        return False
+
+
+def submit(hub: Store, sink: RoomPeer, letter: Letter, *, buttons: tuple[str, ...] = ()) -> Job:
+    request = hub.receive(letter)
+    job = hub.claim("single")
+    assert job is not None
+    assert job.identity.request == request
+    assert hub.answer(Answer(identity=job.identity, parts=("결과",), buttons=buttons))
+    assert hub.deliver(sink) == 1
+    return job
+
+
+def schedule(job: Job, key: str = "a") -> Alarm:
+    return Alarm(
+        key=key,
+        request=job.identity.request,
+        kind="promise",
+        destination="room",
+        note="기한",
+        due=DUE,
+    )
+
+
+def test_owner_evidence_and_actor_matrix(tmp_path: Path) -> None:
+    for n, (owner, later, same, actor, reverse) in enumerate(
+        product(
+            (False, True),
+            (False, True),
+            (False, True),
+            ("lead", "assigned", "other"),
+            (False, True),
+        )
+    ):
+        with ledger(tmp_path / str(n)) as hub:
+            sink = RoomPeer()
+            job = submit(hub, sink, original(DUE - 20), buttons=("가", "나"))
+            [q] = list(hub.decisions())
+            evidence = original(
+                DUE - 3 if later else DUE - 10, "222" if same else "444", "333" if owner else "555"
+            )
+            by: WorkId | Literal["lead"] = (
+                "lead"
+                if actor == "lead"
+                else (job.identity.work if actor == "assigned" else WorkId("another"))
+            )
+            expected = owner and later and (actor == "lead" or (actor == "assigned" and same))
+            if reverse:
+                assert not hub.resolve(q.part, evidence.source, by=by)
+            _ = hub.receive(evidence)
+            assert hub.resolve(q.part, evidence.source, by=by) == expected
+            assert not hub.resolve(q.part, evidence.source, by=by)
+            assert bool(list(hub.decisions())) != expected
+
+
+def test_two_decisions_one_owner_letter_and_click_races(tmp_path: Path) -> None:
+    with ledger(tmp_path / "ledger") as hub:
+        sink = RoomPeer()
+        first = submit(hub, sink, original(DUE - 20), buttons=("예", "아니요"))
+        _ = submit(hub, sink, original(DUE - 19))
+        assert hub.question(sink.sent[-1].post.part)
+        questions = list(hub.decisions())
+        assert len(questions) == 2
+        new = original(DUE - 18)
+        _ = submit(hub, sink, new, buttons=("예", "아니요"))
+        receipt = sink.sent[-1]
+        address = new.source.model_copy(update={"message": receipt.message})
+        codes = options(receipt.post.part, receipt.post.buttons)
+        assert hub.press(address, codes[1][0], "1")
+        assert not hub.press(address, codes[0][0], "2")
+        evidence = original(DUE - 1)
+        _ = hub.receive(evidence)
+        assert not hub.resolve(receipt.post.part, evidence.source, by="lead")
+        for q in reversed(questions):
+            assert hub.resolve(q.part, evidence.source, by=first.identity.work)
+        assert not list(hub.decisions())
+        assert not hub.press(
+            first.letter.source.model_copy(update={"message": sink.sent[0].message}),
+            options(sink.sent[0].post.part, ("예", "아니요"))[0][0],
+            "3",
+        )
+
+
+def test_promise_completion_matrix(tmp_path: Path) -> None:
+    for n, (same, delta, reverse) in enumerate(product((False, True), (-1, 0, 1), (True, False))):
+        with ledger(tmp_path / str(n)) as hub:
+            sink = RoomPeer(DUE + delta)
+            letter = original(DUE - 20)
+            request = hub.receive(letter)
+            first = hub.claim("single")
+            assert first is not None
+            item = schedule(first)
+            assert request == item.request
+            assert hub.schedule(item)
+            assert not hub.schedule(item)
+            assert hub.answer(Answer(identity=first.identity, parts=("결과",)))
+            assert hub.deliver(sink) == 1
+            proof = letter.source.model_copy(
+                update={"message": sink.sent[0].message, "room": "222" if same else "444"}
+            )
+            if reverse:
+                assert hub.cancel(item.key)
+            done = same and delta < 0 and not reverse
+            assert hub.fulfill(item.key, proof) == done
+            assert not hub.fulfill(item.key, proof)
+            assert hub.obligation(item.key) == (reverse, sink.sent[0].post.part if done else None)
+            assert hub.fire(DUE - 1) == 0
+            assert hub.fire(DUE) == int(not done and not reverse)
+            assert hub.fire(DUE + 1) == 0
+            assert hub.deliver(sink) == int(not done and not reverse)
+            assert not hub.cancel(item.key)
+
+
+def test_same_promise_in_two_rooms_closes_only_one(tmp_path: Path) -> None:
+    with ledger(tmp_path / "ledger") as hub:
+        sink = RoomPeer()
+        for room in ("222", "444"):
+            job = submit(hub, sink, original(DUE - 9, room))
+            assert hub.schedule(schedule(job, room))
+        proof = sink.sent[0].post.source.model_copy(update={"message": sink.sent[0].message})
+        assert not hub.fulfill("444", proof)
+        assert hub.fulfill("222", proof)
+        assert hub.fire(DUE) == 1
+        assert hub.deliver(sink) == 1
+        assert sink.sent[-1].post.source.room == "444"
+
+
+def test_reminders_repeat_cancel_and_private_inbox(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    sink = RoomPeer()
+    with ledger(path) as hub:
+        job = submit(hub, sink, original(DUE - 10))
+        public = Alarm(
+            key="r",
+            request=job.identity.request,
+            kind="timer",
+            destination="room",
+            due=DUE,
+            period=60,
+            note="공개",
+        )
+        assert hub.schedule(public)
+        assert hub.schedule(
+            public.model_copy(update={"key": "l", "destination": "lead", "note": "비공개"})
+        )
+        assert hub.fire(DUE) == 2
+    with ledger(path) as hub:
+        assert hub.fire(DUE) == 0
+        assert hub.fire(DUE + 59) == 0
+        assert hub.deliver(sink) == 1
+        assert hub.fire(DUE + 60) == 2
+        assert hub.cancel("r")
+        assert hub.deliver(sink) == 0
+        assert hub.fire(DUE + 120) == 1
+        assert [r.post.body for r in sink.sent] == ["결과", "공개"]
+        assert len(list(hub.inbox())) == 3
+        assert hub.cancel("l")
+        assert hub.fire(DUE + 180) == 0
+
+
+def test_status_is_read_only_and_private(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    assert snapshot(path) == b"[]"
+    assert not path.exists()
+    with ledger(path) as hub:
+        sink = RoomPeer()
+        job = submit(hub, sink, original(DUE - 20), buttons=("선택",))
+        hub.report(
+            Report(
+                work=job.identity.work,
+                event="secret-event",
+                content="private",
+                attachments=("attachment",),
+            )
+        )
+        _ = hub.begin(Room("discord", "111", "222"), "0")
+        raw = snapshot(path)
+        [card] = TypeAdapter(list[Card]).validate_json(raw)
+        assert card.key == job.identity.work
+        assert len(card.dialogs) == 1
+        assert card.thread == "discord:222"
+        assert card.opened_ms > 0
+        for text in ("secret-event", "private", "attachment", "일반 글", "결과"):
+            assert text not in raw.decode()
+
+
+def test_undelivered_alert_once(tmp_path: Path) -> None:
+    with ledger(tmp_path / "ledger") as hub:
+        _ = hub.receive(original(DUE - 10))
+        job = hub.claim("single")
+        assert job is not None
+        assert hub.answer(Answer(identity=job.identity, parts=("첫째", "둘째")))
+        hub.monitor(int(time()) + 20)
+        assert not list(hub.inbox())
+        hub.monitor(int(time()) + 40)
+        hub.monitor(int(time()) + 80)
+        assert len(list(hub.inbox())) == 1
+        assert hub.deliver(RoomPeer()) == 1
+
+
+def test_remote_result_attached_once(tmp_path: Path) -> None:
+    with ledger(tmp_path / "ledger") as hub:
+        job = submit(hub, RoomPeer(), original(DUE - 20))
+        ticket = Ticket("run1", job.identity.call, tmp_path, "compute", ("command", "args"))
+        assert hub.reserve(ticket)
+        hub.missing_remote()
+        assert not hub.reserve(ticket)
+        assert hub.remote_exit(ticket) is None
+        hub.finish_remote(ticket, 7)
+        assert not hub.reserve(ticket)
+        assert hub.remote_exit(ticket) == 7
+        hub.finish_remote(ticket, 7)
+        with pytest.raises(FileExistsError):
+            hub.finish_remote(ticket, 0)
+        with pytest.raises(LookupError):
+            _ = hub.remote_exit(replace(ticket, argv=("other",)))
+        assert len(list(hub.inbox())) == 2
+        assert all(n.work == job.identity.work for n in hub.inbox())
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_migrate_live_parts_buttons_and_echo(tmp_path: Path, *, conflict: bool) -> None:
+    path = tmp_path / "ledger"
+    package = Path(__file__).parents[1] / "wakki_core"
+    letter = original(DUE - 10)
+    with closing(sqlite3.connect(path)) as db, db:
+        _ = db.execute("PRAGMA foreign_keys=ON")
+        for script in ("schema.sql", "v2.sql", "v3.sql"):
+            _ = db.executescript((package / script).read_text(encoding="utf-8"))
+        _ = db.execute("INSERT INTO work VALUES ('w','s','discord','111','222','222',0)")
+        _ = db.execute("INSERT INTO request VALUES ('r','s',?)", (letter.model_dump_json(),))
+        _ = db.execute("INSERT INTO invocation VALUES ('c','r','s','m','answered')")
+        _ = db.execute("INSERT INTO part VALUES ('p','c',0,'result',1,0,NULL,0,'[]')")
+        _ = db.execute(
+            """INSERT INTO button(code,label,part_id,interaction,clicked_on)
+               VALUES ('p:0','yes','p','9','8')"""
+        )
+        _ = db.execute("INSERT INTO echo VALUES ('p','8')")
+        if conflict:
+            _ = db.execute("UPDATE part SET posted='8' WHERE part_id='p'")
+            _ = db.execute("INSERT INTO button VALUES ('p:1','no','p','8','10')")
+        _ = db.execute("INSERT INTO inspection VALUES ('c',0,1)")
+    with ledger(path) as hub, peer(tmp_path / "out") as sink:
+        hub.monitor(int(time()) + 40)
+        assert [r.event for r in hub.inbox()] == (["choices:p"] if conflict else [])
+        assert hub.deliver(sink) == 0  # Migration consumed the directly bound receipt.
+        assert not list(sink.history())
+        assert list(hub.clicks()) == ([] if conflict else [("w", "p:0", "9")])
+        if conflict:
+            [question] = list(hub.decisions())
+            evidence = original(DUE - 1)
+            _ = hub.receive(evidence)
+            assert hub.resolve(question.part, evidence.source, by="lead")
+        assert not list(hub.decisions())
+    with closing(sqlite3.connect(path)) as db:
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    [backup] = list(tmp_path.glob("*.v3"))
+    with closing(sqlite3.connect(backup)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+
+
+def test_replay_real_snowflake_proof(tmp_path: Path) -> None:
+    letter = original(1753856200)
+    key = letter.source.model_copy(update={"message": "1400000000000000000"})
+    with ledger(tmp_path / "ledger") as hub, peer(tmp_path / "out") as sink:
+        _ = hub.receive(letter.model_copy(update={"source": key}))
+        job = hub.claim("single")
+        assert job is not None
+        assert hub.schedule(schedule(job).model_copy(update={"due": max(DUE, int(time()) + 60)}))
+        assert hub.answer(Answer(identity=job.identity, parts=("정리",), buttons=("선택",)))
+        assert hub.deliver(sink) == 1
+        [r] = list(sink.history())
+        earlier = original(1753856201)
+        _ = hub.receive(earlier)
+        assert not hub.resolve(r.post.part, earlier.source, by="lead")
+        assert hub.fulfill("a", key.model_copy(update={"message": r.message}))
+
+
+def test_last_part_after_due_is_late(tmp_path: Path) -> None:
+    with ledger(tmp_path / "ledger") as hub:
+        sink = RoomPeer(DUE - 1)
+        _ = hub.receive(original(DUE - 30))
+        job = hub.claim("single")
+        assert job is not None
+        item = schedule(job)
+        assert hub.schedule(item)
+        with pytest.raises(FileExistsError):
+            _ = hub.schedule(item.model_copy(update={"due": DUE + 1}))
+        assert hub.answer(Answer(identity=job.identity, parts=("하나", "둘")))
+        assert hub.deliver(sink) == 1
+        sink.when += 1
+        assert hub.deliver(sink) == 1
+        for r in sink.sent:
+            assert not hub.fulfill("a", r.post.source.model_copy(update={"message": r.message}))
+        assert hub.fire(DUE + 2) == 1
+
+
+class Interrupted(RoomPeer):
+    @override
+    def send(self, post: Post) -> Receipt:
+        raise InterruptedError(post.part)
+
+
+class Refused(RoomPeer):
+    @override
+    def send(self, post: Post) -> Receipt:
+        raise RefusedError(post.part)
+
+
+def test_cancel_interrupted_occurrence_and_monitor_refusal(tmp_path: Path) -> None:
+    with ledger(tmp_path / "ledger") as hub:
+        sink = RoomPeer()
+        job = submit(hub, sink, original(DUE - 15))
+        item = Alarm(
+            key="a",
+            request=job.identity.request,
+            kind="timer",
+            destination="room",
+            due=DUE,
+            period=60,
+            note="알림",
+        )
+        assert hub.schedule(item)
+        assert hub.fire(DUE) == 1
+        with pytest.raises(InterruptedError):
+            _ = hub.deliver(Interrupted())
+        assert hub.cancel(item.key) == {
+            "cancelled": True,
+            "notice": "이번 것은 이미 나갔을 수 있음",
+        }
+        _ = hub.deliver(sink)
+        assert len(sink.sent) == 1
+        assert hub.schedule(item.model_copy(update={"key": "b"}))
+        assert hub.fire(DUE + 60) == 1
+        assert hub.deliver(Refused()) == 1
+        hub.monitor(int(time()) + 40)
+        assert len(list(hub.inbox())) == 1
+
+
+def test_private_alarm_survives_removal_and_status_is_closed(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    with ledger(path) as hub:
+        _ = hub.receive(original(DUE - 30))
+        job = hub.claim("single")
+        assert job is not None
+        hub.runner_alert(
+            job.identity.call, Report(work=job.identity.work, event="err", content="종료")
+        )
+        [held] = TypeAdapter(list[Card]).validate_json(snapshot(path))
+        assert held.agent == "gone"
+        assert not held.live
+        hub.runner_started(job.identity.call)
+        [resumed] = TypeAdapter(list[Card]).validate_json(snapshot(path))
+        assert resumed.live
+        assert resumed.agent == "working"
+        assert hub.schedule(schedule(job).model_copy(update={"destination": "lead"}))
+        hub.remove_room(Room("discord", "111", "222"))
+        assert hub.fire(DUE) == 1
+        assert len(list(hub.inbox())) == 2
+        [closed] = TypeAdapter(list[Card]).validate_json(snapshot(path))
+        assert closed.closed_ms is not None
+        assert closed.status == "closed"
+        assert not closed.live
+
+
+def test_revision_while_reserved_but_unsent(tmp_path: Path) -> None:
+    with ledger(tmp_path / "ledger") as hub:
+        letter = original(DUE - 30)
+        _ = hub.receive(letter)
+        job = hub.claim("single")
+        assert job is not None
+        revised = letter.model_copy(update={"content": "수정본"})
+        assert hub.revise(revised)
+        hub.release_unsent(job.identity.call)
+        replacement = hub.claim("single")
+        assert replacement is not None
+        assert replacement.letter == revised

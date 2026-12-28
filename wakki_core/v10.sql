@@ -1,0 +1,5 @@
+BEGIN IMMEDIATE;
+ALTER TABLE part ADD COLUMN limited REAL NOT NULL DEFAULT 0;
+UPDATE part SET limited=retry WHERE retry>0;
+PRAGMA user_version=10;
+COMMIT;

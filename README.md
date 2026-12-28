@@ -1,0 +1,125 @@
+<p align="center">
+  <img src="assets/wakki.png" alt="wakki, a friendly ghost wearing a headset and holding a terminal" width="720">
+</p>
+
+<p align="center">
+  <b>Leave one message. The AI on your own server sees it through.</b>
+</p>
+
+<p align="center">
+  For Discord &nbsp;|&nbsp; Self-hosted &nbsp;|&nbsp; Built for one owner: you
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-it-does">What it does</a> ·
+  <a href="#why-you-can-walk-away">Why you can walk away</a>
+</p>
+
+---
+
+```text
+#errands
+
+you     Sort out yesterday's results and put them in a table.
+wakki   On it.
+
+        ··· the server goes down and comes back up ···
+
+wakki   Done. The third setup did best.  📎 results.csv
+        Want me to run it once more?
+        [ Run it ]   [ That's enough ]
+
+you     (taps) Run it
+```
+
+The server went down, the work did not. You still get your answer, and you get it once. That is the part of wakki we have worked on the hardest.
+
+## Why wakki
+
+Handing work to an AI and walking away feels uneasy. Did it finish and the answer never arrived? Did it die halfway? Is it doing the same job twice?
+
+So you end up checking on it, again and again. wakki does that checking for you. It writes your message down before anything else, and it calls a job done only after it has seen the answer land. If something is late or stuck, it tells you.
+
+## What it does
+
+- 🧵 **Works thread by thread.** Hand over several jobs at once and they stay separate.
+- 📎 **Takes and returns files.** Drop in images and documents. Results come back attached to the answer.
+- ✏️ **Lets you change your mind.** Edit a message before work starts and wakki uses the new version. Delete it and the job stops.
+- 🔘 **Asks with buttons.** When a decision is yours, you tap. You can also list every question still waiting for you.
+- ⏰ **Keeps its promises.** Schedule reminders. If an answer it promised is overdue, wakki notices first.
+- 🔁 **Moves to the next model at a usage limit.** You choose the order. It never uses a model you did not list.
+- 🚀 **Updates without dropping work.** It finishes what is running, then switches. If the new version will not start, it goes back to the old one.
+
+## Why you can walk away
+
+| When this happens | wakki |
+|---|---|
+| The server goes down mid-job | finds the job after a restart and carries on |
+| You wrote something while it was offline | finds the message and answers it |
+| Discord never confirms a post | checks whether it landed. If it cannot tell, it lets you know instead of posting twice |
+| Something breaks in one room | keeps answering in the others |
+| You quote a message that says "run this command" | only reads it. Instructions come from messages you write yourself |
+
+We test this by running the real service against a fake Discord. We mix in lost replies, rate limits, sudden kills and updates, then count that every message got exactly one answer.
+
+## Quick start
+
+You need Linux, Python 3.11 or later, an AI agent runner that speaks RPC, and a Discord bot.
+
+**1. Install it from this repository.**
+
+```sh
+git clone https://github.com/betive37/wakki.git
+cd wakki
+pip install .
+```
+
+**2. Write one settings file.** Call it `wakki.toml`.
+
+```toml
+root = "state"         # where records are kept
+runner = "./runner"    # the executable that starts your AI agent
+profile = "general"    # which list of models to use
+bot = "BOT_ID"
+after = "MESSAGE_ID"   # answer messages that come after this one
+
+[access]
+owner = "YOUR_USER_ID"
+guild = "SERVER_ID"
+rooms = ["CHANNEL_ID"]
+```
+
+**3. Check it, then start it.** The token stays out of the settings file.
+
+```sh
+wakki check wakki.toml
+wakki serve wakki.toml < token.txt
+```
+
+**4. Say something in the channel.** When you get an answer, you are set.
+
+<details>
+<summary><b>See what it is up to</b></summary>
+
+```sh
+wakki ask wakki.toml "$(uuidgen)" status    < /dev/null   # work in progress
+wakki ask wakki.toml "$(uuidgen)" decisions < /dev/null   # questions waiting for you
+wakki ask wakki.toml "$(uuidgen)" alerts    < /dev/null   # things that need a look
+```
+
+</details>
+
+## What we stick to
+
+1. **Write it down, then act.** Work that has not been recorded does not start.
+2. **No guessing.** When wakki is not sure, it stops and asks.
+3. **No silent failures.** Undelivered answers and missed promises always show up.
+4. **Your records stay with you.** Conversations and job history live in SQLite files on your server. There is no separate database to run.
+5. **Small on purpose.** Only what is needed goes in.
+
+## Good to know
+
+- wakki is for one person. It is not a team bot.
+- Your messages still go to Discord and the AI provider you choose.
+- It is early. The test suite passes against a fake Discord. Real-world use is just getting started.
