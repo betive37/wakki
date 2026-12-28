@@ -149,6 +149,8 @@ class Intake:
             or parent not in self.api.access.rooms
         ):
             return False
+        if channel.id not in self._parents:
+            self.hub.learn_parent(channel.id, parent)
         self._parents[channel.id] = parent
         return True
 
@@ -242,6 +244,7 @@ class Intake:
         if self._offline:
             self.hub.warn_due()
             return
+        self.hub.retry_folders()
         pending = self.hub.waiting("discord-index", self.api.access.guild)
         rooms = self.hub.waiting("discord", self.api.access.guild)
         for label, stream in self._sources():
@@ -367,7 +370,7 @@ class Intake:
         full = item.model_copy(update={"guild_id": self.api.access.guild})
         letter = self.api.access.accept(full, parent=self._parents.get(room))
         if letter is not None:
-            _ = self.hub.receive(letter)
+            self.hub.accept_owner(letter, self._parents.get(room))
 
     def _refresh(self, key: Address, epoch: int) -> bool:
         """Report whether the read still describes the latest known revision."""
@@ -396,8 +399,8 @@ class Intake:
         full = item.model_copy(update={"guild_id": key.space})
         letter = self.api.access.accept(full, parent=self._parents.get(key.room))
         initial = self.hub.initial(self._room(key.room), self._after)
-        if letter is not None and not self.hub.revise(letter) and int(item.id) > int(initial):
-            _ = self.hub.receive(letter)
+        if letter is not None and int(item.id) > int(initial):
+            self.hub.accept_owner(letter, self._parents.get(key.room), edit=True)
         return True
 
     def _click(self, raw: str) -> None:
@@ -470,16 +473,22 @@ class Intake:
         if item.guild_id != self.api.access.guild or room in self._outside:
             return
         _ = self._denied.pop(room, None)
-        if room in self.api.access.rooms or room in self._parents or item.author.id == self.api.bot:
-            if self._offline:
-                _ = self.hub.begin(self._room(room), self._after)
-            self._save(item, room)
-        elif item.author.id == self.api.access.owner:
+        known = room in self.api.access.rooms or room in self._parents
+        if item.author.id == self.api.access.owner and (
+            not known or not self.hub.verified(self._room(room))
+        ):
             self.hub.stage(self._room(room), self._after, item.id, item.model_dump_json())
             if progress := self._reading.get(room):
-                progress.reopen()
+                if known and not self._offline:
+                    # Keep the same gap and cursor. A live original in a verified
+                    # channel needs a recheck, not another history walk.
+                    self._save(item, room)
+                else:
+                    progress.reopen()
             if not self._offline:
                 self._schedule(room)
+        elif known or item.author.id == self.api.bot:
+            self._save(item, room)
 
     def mark_gap(self) -> None:
         """An invalid dispatch means unproven coverage, not a reason to terminate the service."""

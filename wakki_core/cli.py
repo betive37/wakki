@@ -53,6 +53,19 @@ def _notify(gate: Trial) -> None:
         _ = sys.stderr.write(f"private={event}\n")
 
 
+def _read_replay() -> Replay:
+    bare = not sys.argv[1:]
+    interactive = bare and sys.stdin.isatty()
+    raw = b"" if interactive else sys.stdin.buffer.read()
+    if bare and not raw.strip():
+        usage = "usage: wakki check|serve|ask|resume|transfer wakki.toml ..."
+        if not interactive:
+            raise SystemExit(usage)
+        _ = sys.stdout.write(usage + "\n")
+        raise SystemExit(0)
+    return Replay.model_validate_json(raw)
+
+
 def main() -> None:
     """Keep the default isolated; the connected mode must be selected explicitly."""
     if sys.argv[1:2] and sys.argv[1] in ("check", "serve", "transfer", "resume", "ask"):
@@ -77,7 +90,7 @@ def main() -> None:
         parser.error("--transfer requires --side")
     if args.side and not args.runner:
         parser.error("--side requires --runner")
-    batch = Replay.model_validate_json(sys.stdin.buffer.read())
+    batch = _read_replay()
     if args.side and args.runner:
         directory = Path("wakki-trial")
         with trial(directory, batch.access, side=args.side) as gate:

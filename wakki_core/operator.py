@@ -18,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from . import requests
 from .agenda import Alarm
 from .board import snapshot
-from .discord import Message
+from .discord import Message, Snowflake
 from .domain import (
     Address,
     CallId,
@@ -42,6 +42,11 @@ if TYPE_CHECKING:
     from .store import Store
     from .transport import Channels
     from .trial import Trial
+
+
+class _Folder(Value):
+    room: Snowflake
+    folder: Text
 
 
 class _PendingError(Exception):
@@ -176,6 +181,9 @@ class Operator:
         return _agenda(hub, action, raw)
 
     def _apply(self, hub: Store, db: sqlite3.Connection, action: str, raw: str) -> object:
+        if action == "folder":
+            choice = _Folder.model_validate_json(raw)
+            return hub.choose_folder(choice.room, Path(choice.folder))
         if action == "progress":
             return hub.progress(Progress.model_validate_json(raw), handler=self.handler)
         if action == "submit":
@@ -438,12 +446,18 @@ class Operator:
         number, action, raw, generation = request
         if action == "transfer":
             side = _Transfer.model_validate_json(raw).side
+            if gate.stopping:
+                return _done(number, value=False)
             saved = gate.control.execute(
                 """INSERT INTO change SELECT generation FROM grant
                 JOIN accepting USING(generation) WHERE side=? AND generation=?
                 AND phase IN ('open','activating') ON CONFLICT DO NOTHING""",
                 (side, generation),
             )
+            if saved.rowcount:
+                _ = gate.control.execute(
+                    "UPDATE operator_request SET issued=1 WHERE number=?", (number,)
+                )
             return _done(number, bool(saved.rowcount))
         if action == "status":
             return _done(number, self._status(gate, hub))

@@ -132,7 +132,9 @@ async def test_disconnect_continues_only_once(
         assert a["call"] != b["call"]
         assert b["previous"] == a["call"] == first.identity.call
         assert "남은 것만" in b["instruction"]
-        assert set(b) == {"request", "call", "previous", "instruction"}
+        assert set(b) == {"request", "call", "previous", "instruction", "workspaceInfo"}
+        assert b["workspaceInfo"] == a["workspaceInfo"]
+        assert str(hub.default_folder) in b["workspaceInfo"]
         assert a["instruction"] not in b.values()
         assert not hub.answer(Answer(identity=first.identity, parts=("late",)))
         assert hub.deliver(receiver) == int(behavior == "once")

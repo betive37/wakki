@@ -145,9 +145,13 @@ def _has_instruction(path: Path, job: Job) -> bool:
     return False
 
 
-def prompt(job: Job, previous: CallId | None, file: Path) -> bytes:
+def prompt(job: Job, previous: CallId | None, file: Path, cwd: Path, *, shared: bool) -> bytes:
     """A continuation carries the direct request reference, not a replay of the order."""
     payload: dict[str, str] = {"request": job.identity.request, "call": job.identity.call}
+    info = f"This thread's working directory is fixed at {cwd} and cannot be changed."
+    if shared:
+        info += " Another task is using this working directory."
+    payload["workspaceInfo"] = info
     if previous is None:
         payload["instruction"] = job.letter.model_dump_json()
     else:
@@ -201,9 +205,9 @@ class Conversation:
         if msg.role != "assistant":
             return
         self._models.append(f"{msg.provider}/{msg.model}:{self._effort}")
-        if msg.stop_reason in ("error", "aborted"):
-            self._reply = None
         if msg.stop_reason != "stop":
+            if msg.stop_reason != "toolUse":
+                self._reply = None
             return
         text = "".join(
             value

@@ -110,6 +110,45 @@ wakki ask wakki.toml "$(uuidgen)" alerts    < /dev/null   # things that need a l
 
 </details>
 
+### Working folders
+
+By default wakki records its starting directory and keeps using it across restarts.
+When upgrading an older ledger without directory records, start the new version
+from the original directory once. Keep that directory allowed for existing work.
+
+To set channel defaults, put `folder_roots` **before** `[access]` in `wakki.toml`
+and add the `[room_folders]` table at the end:
+
+```toml
+folder_roots = ["/home/me/projects"]
+
+[access]
+# Keep the existing access settings here.
+
+[room_folders]
+"CHANNEL_ID" = "/home/me/projects/example"
+```
+
+Relative settings use the configuration file's directory. Run `wakki check wakki.toml`
+to verify every default (including the starting directory for unlisted channels).
+Use existing directories inside the allowed roots. Threads inherit their parent
+channel's default. Several threads can run in the same folder at the same time.
+
+To override the default, start the first message with `!folder /absolute/path`
+on its own line. Add the task below it, or send just the line for confirmation.
+You can also choose a folder locally before work starts:
+
+```sh
+printf '%s\n' '{"room":"THREAD_ID","folder":"/home/me/projects/example"}' |
+  wakki ask wakki.toml "$(uuidgen)" folder
+```
+
+If the first choice fails, edit it or send a corrected `!folder` line. Messages
+wait in order; they never silently fall back to a different directory. Once set,
+the directory stays fixed. Any later `!folder` line, including one added by an
+edit, is ordinary message text. If the directory disappears, wakki posts one
+notice for that interruption. Restore it to resume the same task.
+
 ## What we stick to
 
 1. **Write it down, then act.** Work that has not been recorded does not start.
@@ -122,4 +161,5 @@ wakki ask wakki.toml "$(uuidgen)" alerts    < /dev/null   # things that need a l
 
 - wakki is for one person. It is not a team bot.
 - Your messages still go to Discord and the AI provider you choose.
+- After a handoff, wakki keeps the current work database and its immediate predecessor and automatically removes older copies.
 - It is early. The test suite passes against a fake Discord. Real-world use is just getting started.

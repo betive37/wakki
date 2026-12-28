@@ -159,6 +159,17 @@ class State:
         ).fetchall()
         return bool(row) and int(_STRINGS.validate_python(row)[0][0]) >= int(last)
 
+    def verified(self, room: Room) -> bool:
+        """A restart loses the reader, not the outstanding history obligation."""
+        return (
+            self._db.execute(
+                """SELECT 1 FROM boundary WHERE (service,space,room)=(?,?,?)
+                   AND started IS NULL""",
+                room.keys,
+            ).fetchone()
+            is not None
+        )
+
     def exclude(self, room: Room) -> None:
         """Forget a failed discovery for a room outside the configured scope."""
         with self._write() as db:

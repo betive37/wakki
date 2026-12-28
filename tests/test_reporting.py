@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Final, Literal
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from wakki_core.board import snapshot
+from wakki_core.board import Card, snapshot
 from wakki_core.domain import Answer, Upload
 from wakki_core.engine import Engine
 from wakki_core.reporting import Envelope, Handler, Progress
@@ -35,13 +35,21 @@ def test_recipient_and_thread_matrix(
     file = Upload(name="note.txt", data=b"private-or-public")
     body = "주인님 호출, 리드 전용, 알림 없음" * 150
     with ledger(path) as hub:
-        _ = hub.receive(letter())
+        _ = hub.receive(letter(), parent="777")
+        cards = TypeAdapter(list[Card])
+        [waiting] = cards.validate_json(snapshot(path))
+        assert (waiting.model, waiting.last_report_ms) == (None, None)
         job = hub.claim("exe")
         assert job is not None
         item = Progress(
             call=job.identity.call, event="same", needs=needs, content=body, files=(file,)
         )
         number = hub.progress(item, handler=handler)
+        [working] = cards.validate_json(snapshot(path))
+        assert (working.room, working.thread_id) == ("777", job.letter.source.room)
+        assert (working.model, working.live) == (job.identity.model, True)
+        assert working.last_report_ms is not None
+        assert working.last_report_ms > 0
         assert hub.answer(Answer(identity=job.identity, parts=("최종 답",)))
     inbox: list[Envelope] = []
 
@@ -51,6 +59,10 @@ def test_recipient_and_thread_matrix(
 
     with ledger(path) as hub, peer(tmp_path / "out") as receiver:
         assert hub.progress(item, handler="work" if handler == "lead" else "lead") == number
+        [idle] = cards.validate_json(snapshot(path))
+        assert idle.last_report_ms == working.last_report_ms
+        assert not idle.live
+        assert idle.model == working.model
         with pytest.raises(FileExistsError):
             _ = hub.progress(item.model_copy(update={"content": "different"}), handler=handler)
         assert hub.forward(accept) == int(not public)
@@ -159,5 +171,5 @@ def test_live_publication_upgrade(tmp_path: Path) -> None:
         assert hub.forward(lambda e: e.number) == 0
     with closing(sqlite3.connect(path)) as db:
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        assert db.execute("PRAGMA user_version").fetchone() == (13,)
+        assert db.execute("PRAGMA user_version").fetchone() == (17,)
         assert db.execute("SELECT limited FROM part WHERE part_id='p'").fetchone() == (0,)

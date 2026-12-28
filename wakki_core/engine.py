@@ -1,6 +1,7 @@
 """Drive independent RPC streams and the single ledger writer on the same event loop."""
 
 import asyncio
+import os
 from asyncio.subprocess import DEVNULL, PIPE, Process
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext, suppress
@@ -31,6 +32,7 @@ class _Live:
     process: Process
     reader: asyncio.Task[bytes | None]
     startup_deadline: float
+    cwd: Path
     result: Result | None = None
     aborting: bool = False
     deferred: bool = False
@@ -148,6 +150,22 @@ class Engine:
         if failures == _START_LIMIT:
             self._warn(job, "원문 미전달: 시작 실패 4/4; 60초마다 자동 재시도", held=False)
 
+    def _prepare(self, job: Job, directory: Path) -> tuple[Path, list[str]] | None:
+        try:
+            cwd = self.hub.working_directory(job.identity.work)
+        except ValueError:
+            self.hub.missing_directory(job.identity)
+            return None
+        try:
+            options = self.hub.runner_options(job.identity)
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, ValueError):
+                self._warn(job, str(exc))
+            self._retry(job)
+            return None
+        return cwd, options
+
     async def start(self, job: Job) -> bool:
         """Never send the same prompt to a second process."""
         key = job.identity
@@ -159,11 +177,10 @@ class Engine:
         ):
             return False
         directory = self.root / key.session
-        try:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        except OSError:
-            self._retry(job)
+        prepared = self._prepare(job, directory)
+        if prepared is None:
             return False
+        cwd, options = prepared
         bound = self.hub.bound(key.session)
         if bound and (not bound.is_relative_to(directory) or not same_session(bound, key.session)):
             self._warn(job, "세션 파일과 번호 불일치")
@@ -179,6 +196,7 @@ class Engine:
             str(directory),
             "--model",
             key.model,
+            *options,
             *source,
         ]
         self._opening.add(key.call)
@@ -186,7 +204,13 @@ class Engine:
             if not self.hub.effects.admit():
                 return False
             process = await asyncio.create_subprocess_exec(
-                *argv, stdin=PIPE, stdout=PIPE, stderr=DEVNULL, limit=64 * 1024 * 1024
+                *argv,
+                cwd=cwd,
+                env={**os.environ, "PWD": str(cwd)},
+                stdin=PIPE,
+                stdout=PIPE,
+                stderr=DEVNULL,
+                limit=64 * 1024 * 1024,
             )
         except OSError:
             self._retry(job)
@@ -198,6 +222,7 @@ class Engine:
             process,
             asyncio.create_task(_read(process)),
             monotonic() + 30,
+            cwd,
         )
         self.hub.runner_started(key.call)
         return True
@@ -330,7 +355,9 @@ class Engine:
                 live.write(event)
             elif isinstance(event, Path):
                 if current := self.hub.dispatch_job(key, event, live.process.pid):
-                    live.write(prompt(current, self.hub.continuation(key.request), event))
+                    previous = self.hub.continuation(key.request)
+                    shared = self.hub.shared_folder(key.work)
+                    live.write(prompt(current, previous, event, live.cwd, shared=shared))
                 else:
                     live.deferred = True
                     live.close()

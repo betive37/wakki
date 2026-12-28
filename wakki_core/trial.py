@@ -1,6 +1,7 @@
 """An isolated blue/green rehearsal. The copy worker never owns the delivery lock."""
 
 import asyncio
+import json
 import sqlite3
 import sys
 from asyncio.subprocess import DEVNULL, PIPE
@@ -245,6 +246,12 @@ class Trial:
             for suffix in ("", "-wal", "-shm", ".lock"):
                 Path(str(target) + suffix).unlink(missing_ok=True)
 
+    @property
+    def stopping(self) -> bool:
+        """The connection owns shutdown, including while the writer is between sides."""
+        stop = self.control.stopping
+        return stop is not None and stop.is_set()
+
     async def switch(
         self, side: Side, policy: Policy, *, budget: float = _LIMIT, activate: bool = False
     ) -> Side | None:
@@ -265,7 +272,7 @@ class Trial:
         name = f"{next_side}-{uuid4().hex}.db"
         target = self.root / name
         try:
-            if monotonic() >= deadline:
+            if self.stopping or monotonic() >= deadline:
                 raise TimeoutError
             async with asyncio.timeout(deadline - monotonic()):
                 if reason := await self._copy(path, target):
@@ -286,12 +293,20 @@ class Trial:
         if self._decision(target, "fenced", "ready") != "activate" or monotonic() >= deadline:
             self._abandon(target, "최종 사본 대조 실패·시간 초과: 기존 판으로 복귀")
             return side
+        return self._promote(path, target, next_side, activate=activate)
+
+    def _promote(self, path: Path, target: Path, next_side: Side, *, activate: bool) -> Side:
+        """Check shutdown after obtaining the write lock, before retiring the old owner."""
         with self.control as db:
+            _ = db.execute("BEGIN EXCLUSIVE")
+            if self.stopping:
+                self._abandon(target, "종료 중 전환 취소: 기존 판 유지")
+                return opposite(next_side)
             _ = db.execute("DELETE FROM change WHERE generation=?", (path.name,))
             _ = db.execute("INSERT INTO retired VALUES (?)", (path.name,))
             _ = db.execute(
                 "UPDATE grant SET phase=?,side=?,generation=?",
-                ("activating" if activate else "open", next_side, name),
+                ("activating" if activate else "open", next_side, target.name),
             )
         return next_side
 
@@ -315,6 +330,9 @@ class Trial:
 
     def interrupted(self) -> None:
         """Recover only before an activation whose source was already reconciled."""
+        if not isinstance(self._endpoint, FakeDiscord):
+            # A locked inbox may have outlasted the previous writer's shutdown deadline.
+            self._cancel_transfers()
         _, path, phase = self.current()
         if phase in ("copying", "checking", "blocked"):
             new: New = "copying" if phase == "copying" else "absent"
@@ -392,11 +410,7 @@ class Trial:
                 return await self._serve(hub, engine, stop=stop)
             finally:
                 self.control.warn = None
-                if (
-                    engine.active
-                    and (activating or (self.control.stopping and self.control.stopping.is_set()))
-                    and not await engine.quiesce(0)
-                ):
+                if engine.active and (activating or self.stopping) and not await engine.quiesce(0):
                     raise FencedError
                 self.notify(hub)
 
@@ -424,16 +438,31 @@ class Trial:
             continue
         return stop or self.close_requests()
 
+    def _cancel_transfers(self) -> None:
+        with self.control as db:
+            _ = db.execute("DELETE FROM change")
+            _ = db.execute(
+                """UPDATE operator_request
+                   SET result=json_object('number',number,'state','done','result',json('false'))
+                   WHERE action='transfer' AND (result IS NULL OR
+                   (issued AND generation=(SELECT generation FROM grant)
+                    AND result->>'$.result'))"""
+            )
+
     def close_requests(self) -> bool:
         """Seal admission and inspect the final request in the same transaction."""
         with self.control as db:
             _ = db.execute("DELETE FROM accepting")
+            if self.stopping:
+                self._cancel_transfers()
+                return False
             return self.requested()
 
     def admit(self) -> None:
         """Make the live generation eligible to receive an external command."""
         with self.control as db:
-            _ = db.execute("INSERT OR IGNORE INTO accepting SELECT generation FROM grant")
+            if not self.stopping:
+                _ = db.execute("INSERT OR IGNORE INTO accepting SELECT generation FROM grant")
 
     def requested(self) -> bool:
         """An in-flight service only accepts a request addressed to its generation."""
@@ -446,21 +475,29 @@ class Trial:
         with self.control as db:
             _ = db.execute("DELETE FROM change WHERE generation=(SELECT generation FROM grant)")
 
+    async def _handoff(self, side: Side, policy: Policy) -> Side:
+        _ = self.close_requests()
+        if self.stopping:
+            return side
+        result = await self.switch(side, policy, activate=True)
+        if result == side:
+            self._consume()
+        if result is None:
+            raise FencedError(side)
+        return result
+
     async def operate(self, side: Side, policy: Policy, runner: Path, *, transfer: bool) -> Side:
         """A failed pre-activation check immediately returns control to the incumbent."""
         changing = self.current()[2] == "blocked" and transfer
         if not changing:
             changing = await self._service(side, policy, runner, stop=transfer)
-        while changing:
-            _ = self.close_requests()
-            result = await self.switch(side, policy, activate=True)
-            if result == side:
-                self._consume()
-            if result is None:
-                raise FencedError(side)
+        while changing and not self.stopping:
+            result = await self._handoff(side, policy)
             try:
                 self.prune()
                 self.admit()
+                if self.stopping:
+                    return result
                 changing = await self._service(
                     result, policy, runner, stop=False, activating=result != side
                 )
@@ -472,7 +509,7 @@ class Trial:
                 LookupError,
                 asyncio.CancelledError,
             ):
-                if self.control.stopping and self.control.stopping.is_set():
+                if self.stopping:
                     raise
                 if result == side or self.current()[2] != "activating":
                     raise
@@ -569,6 +606,18 @@ def request(root: Path, side: Side) -> bool:
         db,
     ):
         db.patience = _LIMIT
+        if db.execute("SELECT kind FROM endpoint").fetchone() != ("simulation",):
+            # Only the connected writer can see SIGTERM before the next engine tick.
+            try:
+                reply = requests.enqueue(
+                    root.resolve(), uuid4().hex, "transfer", json.dumps({"side": side}), wait=_LIMIT
+                )
+            except ValueError:
+                return False
+            receipt = TypeAdapter(dict[str, str | bool]).validate_json(reply)
+            if receipt["state"] == "pending":
+                raise TimeoutError(side)
+            return receipt.get("result") is True
         _ = db.execute("BEGIN IMMEDIATE")
         try:
             flock(guard, LOCK_SH | LOCK_NB)

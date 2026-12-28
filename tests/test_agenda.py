@@ -239,7 +239,11 @@ def test_status_is_read_only_and_private(tmp_path: Path) -> None:
         [card] = TypeAdapter(list[Card]).validate_json(raw)
         assert card.key == job.identity.work
         assert len(card.dialogs) == 1
+        assert card.open_questions == 1
         assert card.thread == "discord:222"
+        assert card.room == "222"
+        assert card.thread_id is None
+        assert card.folder == str(hub.default_folder)
         assert card.opened_ms > 0
         for text in ("secret-event", "private", "attachment", "일반 글", "결과"):
             assert text not in raw.decode()

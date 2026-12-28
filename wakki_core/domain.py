@@ -23,7 +23,7 @@ class Value(BaseModel):
 class Address(Value):
     """An original message, not the possibly different message that it quotes."""
 
-    service: Literal["discord", "slack"]
+    service: Literal["discord"]
     space: Text
     room: Text
     message: Text

@@ -4,17 +4,19 @@ import sqlite3
 from collections.abc import Generator, Iterator
 from contextlib import closing, contextmanager
 from fcntl import LOCK_EX, LOCK_NB, flock
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from time import time
 from typing import Final, Literal
 from uuid import uuid4
 
 from pydantic import TypeAdapter
+from typing_extensions import override
 
 from . import reporting
-from .agenda import Agenda
+from .agenda import Agenda, Alarm
 from .database import Database
+from .discord import Snowflake
 from .domain import (
     Answer,
     Assignment,
@@ -35,9 +37,20 @@ from .domain import (
     WorkId,
 )
 from .inspection import Check, Inspector
+from .state import Scan
 from .work import Policy
 
-_VERSION: Final = 13
+_VERSION: Final = 17
+_WORKSPACE_VERSION: Final = 15
+_INPUT_VERSION: Final = 16
+_NOTICES: Final = {
+    "default": "Default folder unavailable. Restore it or send !folder /absolute/path.",
+    "choice": "Folder missing or not allowed. Edit the first line to !folder /absolute/path.",
+    "assigned": "A local folder was selected. Remove the !folder line or correct its path.",
+    "missing": "Assigned folder unavailable. Restore it to resume this task.",
+    "confirmed": "Folder set for this thread.",
+}
+_HELD: Final = TypeAdapter(list[tuple[str, str, str | None, str]])
 _FILES: Final = TypeAdapter(tuple[Upload, ...])
 _EXPIRY: Final = 5
 _STRINGS: Final = TypeAdapter(list[tuple[str]])
@@ -55,6 +68,37 @@ class ConflictingReceiptError(RuntimeError):
 
 def _id() -> str:
     return uuid4().hex
+
+
+def checked_directory(path: Path, roots: tuple[Path, ...]) -> Path:
+    """Check the real target, including the final component of a symlink."""
+    if not path.is_absolute():
+        raise ValueError
+    try:
+        actual = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        reason = "Working directory unavailable"
+        raise ValueError(reason) from exc
+    if not actual.is_dir() or not any(actual.is_relative_to(root) for root in roots):
+        reason = "Working directory not allowed"
+        raise ValueError(reason)
+    return actual
+
+
+def _directive(letter: Letter) -> tuple[Path | None, Letter]:
+    line, _, body = letter.content.partition("\n")
+    command, _, argument = line.partition(" ")
+    if command != "!folder":
+        return None, letter
+    return Path(argument.strip()), letter.model_copy(update={"content": body})
+
+
+def _body(letter: Letter) -> str | None:
+    return letter.model_dump_json() if letter.content.strip() or letter.attachments else None
+
+
+def _bound_input(raw: str) -> str | None:
+    return _body(_directive(Letter.model_validate_json(raw))[1])
 
 
 @contextmanager
@@ -93,6 +137,11 @@ def ledger(
                 else (policy or Policy.load("general")).model_dump_json()
             )
             db.create_function("initial_policy", 0, lambda: config)
+            if version < _WORKSPACE_VERSION:
+                directory = str(Path.cwd())
+                db.create_function("initial_folder", 0, lambda: directory)
+            if version < _INPUT_VERSION:
+                db.create_function("bound_input", 1, _bound_input)
             for step in range(max(version, 1) + 1, _VERSION + 1):
                 script = Path(__file__).with_name(f"v{step}.sql").read_text(encoding="utf-8")
                 _ = db.executescript(script)
@@ -101,6 +150,195 @@ def ledger(
 
 class Store(Agenda):
     """Changes relational facts; no separate mutable status snapshot."""
+
+    folder_roots: tuple[Path, ...] = ()
+    room_folders: dict[Snowflake, Path] | None = None
+
+    @cached_property
+    def default_folder(self) -> Path:
+        """Use the location recorded when the workspace was initialized."""
+        (directory,) = TypeAdapter(tuple[str]).validate_python(
+            self._db.execute("SELECT directory FROM workspace").fetchone()
+        )
+        return Path(directory)
+
+    def _checked(self, path: Path) -> Path:
+        return checked_directory(path, self.folder_roots or (self.default_folder,))
+
+    def folder_for(self, room: str) -> Path | None:
+        """A Discord channel ID identifies the same destination across reconnects."""
+        row = TypeAdapter(tuple[str] | None).validate_python(
+            self._db.execute(
+                """SELECT folder FROM work WHERE room=? AND folder IS NOT NULL
+                   UNION ALL SELECT folder FROM folder_choice WHERE room=?""",
+                (room, room),
+            ).fetchone()
+        )
+        return Path(row[0]) if row else None
+
+    def choose_folder(self, room: str, path: Path) -> str:
+        """A local or direct owner choice can precede, but never move, a work."""
+        folder = self._checked(path)
+        with self._write() as db:
+            existing = self.folder_for(room)
+            if existing is None:
+                _ = db.execute("INSERT INTO folder_choice VALUES (?,?)", (room, str(folder)))
+                self._resolve_folder(room)
+            elif existing != folder:
+                reason = "Working directory already assigned"
+                raise ValueError(reason)
+        return str(folder)
+
+    def working_directory(self, work: WorkId) -> Path:
+        """Each launch must still point at the exact folder accepted for this work."""
+        (saved,) = TypeAdapter(tuple[str]).validate_python(
+            self._db.execute("SELECT folder FROM work WHERE work_id=?", (work,)).fetchone()
+        )
+        if self._checked(Path(saved)) != Path(saved):
+            raise ValueError
+        return Path(saved)
+
+    def shared_folder(self, work: WorkId) -> bool:
+        """Only dispatched, still running calls count as peers; this never gates admission."""
+        return (
+            self._db.execute(
+                """SELECT 1 FROM work JOIN invocation USING(session_id) JOIN dispatch USING(call_id)
+                   WHERE phase='running' AND call_id NOT IN (SELECT call_id FROM outcome)
+                   AND work_id<>? AND folder=(
+                     SELECT folder FROM work WHERE work_id=?) LIMIT 1""",
+                (work, work),
+            ).fetchone()
+            is not None
+        )
+
+    def _folder_notice(self, request: str, notice: str) -> None:
+        key = _id()
+        if notice != "confirmed":
+            _ = self._db.execute(
+                """INSERT INTO warning SELECT ?,
+                   room||'/'||message||': '||? FROM request WHERE request_id=?""",
+                (f"folder:{notice}:{key}", _NOTICES[notice], request),
+            )
+        _ = self.schedule(
+            Alarm(
+                key=key,
+                request=RequestId(request),
+                kind="timer",
+                destination="room",
+                due=0,
+                note=_NOTICES[notice],
+            )
+        )
+
+    def _candidate(self, path: Path) -> Path | None:
+        try:
+            return self._checked(path)
+        except ValueError:
+            return None
+
+    def _select_folder(
+        self,
+        choices: list[tuple[str, Path | None]],
+        local: Path | None,
+        default: Path,
+        reason: str | None,
+    ) -> tuple[str | None, Path] | None:
+        if reason in ("choice", "default") and local and self._candidate(local) == local:
+            return None, local
+        for request, choice in choices:
+            candidate = self._candidate(choice or local or default)
+            if candidate and (local is None or candidate == local):
+                return request, candidate
+        for request, choice in choices:
+            notice = "choice" if choice else "default"
+            if local and choice:
+                notice = "assigned"
+            if self._db.execute(
+                """INSERT INTO folder_hold VALUES (?,?) ON CONFLICT(request_id)
+                   DO UPDATE SET notice=excluded.notice WHERE notice IS NOT excluded.notice""",
+                (request, notice),
+            ).rowcount:
+                self._folder_notice(request, notice)
+        return None
+
+    def _resolve_folder(self, room: str) -> None:
+        """Interpret commands once, in the transaction that fixes the directory."""
+        rows = _HELD.validate_python(
+            self._db.execute(
+                """SELECT r.request_id,r.letter,h.notice,coalesce(w.parent,w.room)
+                   FROM runnable r JOIN work w USING(session_id)
+                   LEFT JOIN folder_hold h USING(request_id)
+                   JOIN boundary b ON (b.service,b.space,b.room)=(r.service,r.space,r.room)
+                   WHERE r.room=? AND b.started IS NULL AND w.folder IS NULL
+                   ORDER BY length(r.message),r.message""",
+                (room,),
+            ).fetchall()
+        )
+        if not rows:
+            return
+        requests = [(key, *_directive(Letter.model_validate_json(raw))) for key, raw, *_ in rows]
+        first, _, reason, parent = rows[0]
+        local = self.folder_for(room)
+        default = (self.room_folders or {}).get(parent, self.default_folder)
+        choices = [(key, path) for key, path, _ in requests if key == first or path is not None]
+        selection = self._select_folder(choices, local, default, reason)
+        if selection is None:
+            return
+        selected, folder = selection
+        _ = self._db.execute(
+            "UPDATE work SET folder=? WHERE room=? AND folder IS NULL", (str(folder), room)
+        )
+        _ = self._db.execute("DELETE FROM folder_choice WHERE room=?", (room,))
+        for request, choice, body in requests:
+            _ = self._db.execute("DELETE FROM folder_hold WHERE request_id=?", (request,))
+            if choice is not None:
+                effective = _body(body)
+                _ = self._db.execute("INSERT INTO folder_input VALUES (?,?)", (request, effective))
+                if request == selected and effective is None:
+                    self._folder_notice(request, "confirmed")
+
+    def missing_directory(self, identity: Assignment) -> None:
+        """Pause the work, not its original or its unissued reservation."""
+        with self._write() as db:
+            if db.execute(
+                "UPDATE work SET folder_missing=1 WHERE work_id=? AND NOT folder_missing",
+                (identity.work,),
+            ).rowcount:
+                self._folder_notice(identity.request, "missing")
+
+    def retry_folders(self) -> None:
+        """Retry missing directories in the existing room recovery pass."""
+        rows = self._db.execute(
+            "SELECT room,folder FROM work WHERE folder IS NULL OR folder_missing"
+        ).fetchall()
+        for room, folder in TypeAdapter(list[tuple[str, str | None]]).validate_python(rows):
+            with self._write():
+                if folder is None:
+                    self._resolve_folder(room)
+                elif self._candidate(Path(folder)) == Path(folder):
+                    _ = self._db.execute("UPDATE work SET folder_missing=0 WHERE room=?", (room,))
+
+    @override
+    def finish(self, scan: Scan, cursor: str) -> None:
+        """Complete verification and release the originals in one writer transaction."""
+        with self._write():
+            super().finish(scan, cursor)
+            if scan.room.service == "discord":
+                self._resolve_folder(scan.room.room)
+
+    def accept_owner(self, letter: Letter, parent: str | None, *, edit: bool = False) -> None:
+        """Save the authenticated original before evaluating its own first line."""
+        key = letter.source
+        address = (key.service, key.space, key.room, key.message)
+        with self._write() as db:
+            if db.execute(
+                "SELECT 1 FROM stopped WHERE (service,space,room,message)=(?,?,?,?)",
+                address,
+            ).fetchone():
+                return
+            if not edit or not self.revise(letter):
+                _ = self.receive(letter, parent=parent, unassigned=True)
+            self._resolve_folder(key.room)
 
     def gate_warning(self) -> None:
         """Record a distinct lock episode without cancelling the writer's transaction."""
@@ -184,7 +422,14 @@ class Store(Agenda):
             ).validate_python(parts),
         }
 
-    def receive(self, letter: Letter, *, initial: Policy | None = None) -> RequestId:
+    def receive(
+        self,
+        letter: Letter,
+        *,
+        initial: Policy | None = None,
+        unassigned: bool = False,
+        parent: str | None = None,
+    ) -> RequestId:
         """Bind a verified original once, even when a redelivery has changed content."""
         key = letter.source
         room = (key.service, key.space, key.room)
@@ -200,16 +445,24 @@ class Store(Agenda):
                 return RequestId(previous[0][0])
             route = (*room, letter.conversation)
             _ = db.execute(
-                """INSERT INTO work(work_id,session_id,service,space,room,conversation)
-                   VALUES (?,?,?,?,?,?)
+                """INSERT INTO work(
+                       work_id,session_id,service,space,room,conversation,folder,parent)
+                   VALUES (?,?,?,?,?,?,?,?)
                    ON CONFLICT(service,space,room,conversation) DO NOTHING""",
-                (_id(), _id(), *route),
+                (_id(), _id(), *route, None if unassigned else str(self.default_folder), parent),
             )
+            profile = (self.profiles or {}).get(parent or key.room)
+            policy = profile.policy if profile else initial
             _ = db.execute(
-                """INSERT INTO policy SELECT work_id,coalesce(?,initial_policy()) FROM work
+                """INSERT INTO policy SELECT work_id,
+                   json_patch(coalesce(?,initial_policy()),json_object('profile',?)) FROM work
                    WHERE service=? AND space=? AND room=? AND conversation=?
                    ON CONFLICT(work_id) DO NOTHING""",
-                (initial.model_dump_json() if initial is not None else None, *route),
+                (
+                    policy.model_dump_json() if policy else None,
+                    profile.name if profile else None,
+                    *route,
+                ),
             )
             request = RequestId(_id())
             _ = db.execute(
@@ -222,8 +475,9 @@ class Store(Agenda):
 
     def _job(self, call: CallId) -> Job | None:
         rows = self._db.execute(
-            """SELECT request_id,work_id,session_id,call_id,model,letter
+            """SELECT request_id,work_id,session_id,call_id,model,coalesce(f.body,letter)
                FROM invocation JOIN request USING(request_id,session_id) JOIN work USING(session_id)
+               LEFT JOIN folder_input f USING(request_id)
                WHERE call_id=? AND phase <> 'replaced'""",
             (call,),
         ).fetchall()
@@ -244,6 +498,19 @@ class Store(Agenda):
         with self._write() as db:
             selected = self._select(model, target)
             if selected is None:
+                if self.profiles:
+                    _ = db.execute(
+                        """INSERT INTO warning
+                           SELECT 'models:'||request_id,pending.room||'/'||message||
+                               ': No allowed model available; waiting for capacity'
+                           FROM pending JOIN work w USING(session_id)
+                           JOIN limits l ON l.channel=coalesce(w.parent,w.room)
+                           WHERE EXISTS (SELECT 1 FROM allowed_models a WHERE a.work_id=w.work_id)
+                           AND NOT EXISTS (
+                               SELECT value FROM allowed_models a WHERE a.work_id=w.work_id
+                               EXCEPT SELECT model FROM capacity WHERE available=0)
+                           ON CONFLICT DO NOTHING"""
+                    )
                 return None
             request, chosen = selected
             call = CallId(_id())
@@ -258,7 +525,7 @@ class Store(Agenda):
         """Only a still-runnable and definitely unsent reservation may open."""
         return (
             self._db.execute(
-                """SELECT 1 FROM invocation i JOIN runnable USING(request_id,session_id)
+                """SELECT 1 FROM invocation i JOIN executable USING(request_id,session_id)
                LEFT JOIN opening o USING(call_id) WHERE i.call_id=? AND i.phase='running'
                AND NOT EXISTS(SELECT 1 FROM dispatch WHERE call_id=i.call_id)
                AND (o.call_id IS NULL OR (o.retry<=?))""",
@@ -299,7 +566,8 @@ class Store(Agenda):
     def due_openings(self, now: float) -> Iterator[Job]:
         """Do not wait for the periodic provider check to retry a failed launch."""
         rows = self._db.execute(
-            """SELECT call_id FROM invocation i LEFT JOIN opening o USING(call_id)
+            """SELECT call_id FROM invocation i JOIN executable USING(request_id,session_id)
+               LEFT JOIN opening o USING(call_id)
                WHERE phase='running' AND NOT EXISTS (SELECT 1 FROM dispatch d
                WHERE d.call_id=i.call_id) AND (o.call_id IS NULL OR (retry<=?))""",
             (now,),

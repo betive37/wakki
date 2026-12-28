@@ -1,7 +1,9 @@
 """Durable hand-off and settlement. Only direct runner evidence can unlock an answer."""
 
+import sqlite3
 import tomllib
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Final, Literal
 from uuid import UUID
@@ -63,6 +65,15 @@ class Policy(Value):
             return cls.model_validate(tomllib.load(stream)[name], strict=False)
 
 
+@dataclass(frozen=True, slots=True)
+class RoomProfile:
+    """Operator-owned limits, independent of a task's narrower selection."""
+
+    name: str
+    policy: Policy
+    overlay: Path | None
+
+
 class Availability(Value):
     """A provider observation; elapsed wall time is not proof of restored capacity."""
 
@@ -113,6 +124,91 @@ class Verification(Value):
 class Work(State):
     """Use the ledger's writer, not a parallel status cache."""
 
+    profiles: dict[str, RoomProfile] | None = None
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        """Filter each task's ordered policy by the current connection's channel limits."""
+        super().__init__(db)
+        _ = db.execute("CREATE TEMP TABLE limits(channel TEXT PRIMARY KEY, policy TEXT NOT NULL)")
+        _ = db.execute(
+            """CREATE TEMP VIEW allowed_models AS
+               SELECT w.work_id,m.key,m.value FROM work w JOIN policy USING(work_id)
+               LEFT JOIN limits l ON l.channel=coalesce(w.parent,w.room),
+               json_each(config,'$.models') m
+               WHERE l.channel IS NULL OR m.value IN (
+                   SELECT value FROM json_each(l.policy,'$.models'))"""
+        )
+
+    def bind_profiles(self, profiles: dict[str, RoomProfile]) -> None:
+        """Reconcile existing work before any unsent invocation can open."""
+        self.profiles = profiles
+        with self._write() as db:
+            _ = db.execute("DELETE FROM limits")
+            _ = db.executemany(
+                "INSERT INTO limits VALUES (?,?)",
+                [(room, p.policy.model_dump_json()) for room, p in profiles.items()],
+            )
+            if profiles:
+                self._reconcile_profiles()
+
+    def _reconcile_profiles(self) -> None:
+        _ = self._db.execute(
+            """INSERT OR IGNORE INTO warning
+               SELECT 'profile:'||work_id||':'||config||':'||l.policy,
+                      room||': Channel profile excludes selected models; check task '||work_id
+               FROM work w JOIN policy USING(work_id)
+               JOIN limits l ON l.channel=coalesce(parent,room)
+               WHERE EXISTS (SELECT value FROM json_each(config,'$.models')
+                   EXCEPT SELECT value FROM allowed_models a WHERE a.work_id=w.work_id)"""
+        )
+        _ = self._db.execute(
+            """UPDATE invocation SET phase='replaced' WHERE phase='running'
+               AND NOT EXISTS (SELECT 1 FROM dispatch d WHERE d.call_id=invocation.call_id)
+               AND EXISTS (SELECT 1 FROM work w JOIN limits l ON l.channel=coalesce(parent,room)
+                   WHERE w.session_id=invocation.session_id AND invocation.model NOT IN (
+                       SELECT value FROM allowed_models a WHERE a.work_id=w.work_id))"""
+        )
+
+    def learn_parent(self, room: str, parent: str) -> None:
+        """Pre-directory ledgers have no parent until Discord confirms the thread."""
+        with self._write() as db:
+            changed = db.execute(
+                "UPDATE work SET parent=? WHERE room=? AND parent IS NULL", (parent, room)
+            ).rowcount
+            if changed and self.profiles and parent in self.profiles:
+                self._reconcile_profiles()
+
+    def _profile(self, work: WorkId) -> RoomProfile | None:
+        if not self.profiles:
+            return None
+        [(room,)] = _STR.validate_python(
+            self._db.execute(
+                "SELECT coalesce(parent,room) FROM work WHERE work_id=?", (work,)
+            ).fetchall()
+        )
+        return self.profiles.get(room)
+
+    def runner_options(self, key: Assignment) -> list[str]:
+        """Validate a reservation again after a restart, before spawning any child."""
+        profile = self._profile(key.work)
+        if profile is None:
+            return []
+        if key.model not in profile.policy.models:
+            reason = "Reserved model no longer allowed in this channel"
+            raise ValueError(reason)
+        path = profile.overlay
+        if path is None:
+            return []
+        if not path.is_file():
+            reason = "Profile configuration unavailable"
+            raise ValueError(reason)
+        try:
+            with path.open("rb"):
+                return ["--config", str(path)]
+        except OSError as exc:
+            reason = "Profile configuration unreadable"
+            raise ValueError(reason) from exc
+
     def work_for(self, request: RequestId) -> WorkId:
         """Resolve a request through its original session."""
         rows = self._db.execute(
@@ -133,11 +229,15 @@ class Work(State):
 
     def configure(self, work: WorkId, policy: Policy) -> None:
         """Select models for future claims without replacing a live process."""
+        profile = self._profile(work)
+        if profile and not set(policy.models) <= set(profile.policy.models):
+            raise ValueError(work)
         with self._write() as db:
             _ = db.execute(
-                """INSERT INTO policy VALUES (?,?) ON CONFLICT(work_id)
+                """INSERT INTO policy VALUES (?,json_patch(?,json_object('profile',?)))
+                   ON CONFLICT(work_id)
                    DO UPDATE SET config=excluded.config""",
-                (work, policy.model_dump_json()),
+                (work, policy.model_dump_json(), profile.name if profile else None),
             )
 
     def _capacity(self, sample: Availability) -> bool:
@@ -170,7 +270,7 @@ class Work(State):
             return (_STR.validate_python(rows)[0][0], fixed) if rows else None
         rows = self._db.execute(
             """SELECT request_id,m.value FROM pending JOIN work USING(session_id)
-               JOIN policy USING(work_id),json_each(config,'$.models') m
+               JOIN allowed_models m USING(work_id)
                WHERE (? IS NULL OR request_id=?) AND NOT EXISTS (
                SELECT 1 FROM capacity c WHERE c.model=m.value AND c.available=0)
                ORDER BY EXISTS (SELECT 1 FROM invocation i WHERE i.request_id=pending.request_id)
@@ -209,10 +309,10 @@ class Work(State):
         """Commit the session and command before the first byte of the prompt."""
         with self._write() as db:
             matches = db.execute(
-                """SELECT 1 FROM invocation JOIN runnable USING(request_id,session_id)
-                   JOIN work USING(session_id) JOIN policy USING(work_id)
+                """SELECT 1 FROM invocation JOIN executable USING(request_id,session_id)
+                   JOIN work USING(session_id)
                    WHERE (call_id,session_id,work_id,request_id,model)=(?,?,?,?,?)
-                   AND model IN (SELECT value FROM json_each(config,'$.models'))
+                   AND model IN (SELECT value FROM allowed_models a WHERE a.work_id=work.work_id)
                    AND phase='running' """,
                 (identity.call, identity.session, identity.work, identity.request, identity.model),
             ).fetchall()

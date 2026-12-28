@@ -7,6 +7,7 @@ import signal
 import sqlite3
 import sys
 import tomllib
+from contextlib import closing
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -17,7 +18,7 @@ from uuid import uuid4
 
 import discord
 import httpx2
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from . import requests
 from .database import GateStoppedError
@@ -28,10 +29,10 @@ from .inspection import Inspector, external
 from .intake import Intake
 from .operator import Operator
 from .reporting import Handler
-from .store import Store
+from .store import Store, checked_directory
 from .transport import Channels
 from .trial import FencedError, Trial, trial
-from .work import Policy
+from .work import Policy, RoomProfile
 
 API = "https://discord.com/api/v10/"
 GRACE = 120.0
@@ -53,6 +54,10 @@ class Settings(BaseModel):
     bot: Snowflake
     after: str = Field(pattern=r"^(0|[1-9][0-9]{0,19})$")
     access: Access
+    folder_roots: tuple[Path, ...] = ()
+    room_folders: dict[Snowflake, Path] = Field(default_factory=dict)
+    room_profiles: dict[Snowflake, str] = Field(default_factory=dict)
+    profile_configs: dict[str, Path] = Field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path, *, preflight: bool = True) -> "Settings":
@@ -61,9 +66,26 @@ class Settings(BaseModel):
             config = cls.model_validate(tomllib.load(file), strict=False)
         if not config.access.rooms or config.bot == config.access.owner:
             raise ValueError
-        _ = Policy.load(config.profile)
+        for name in {config.profile, *config.room_profiles.values(), *config.profile_configs}:
+            _ = Policy.load(name)
         root = (path.parent / config.root).resolve()
-        updates: dict[str, Path] = {"root": root}
+        rooms = config.room_folders.keys() | config.room_profiles.keys()
+        if not rooms <= config.access.rooms:
+            raise ValueError
+        overlays = {
+            name: (path.parent / file).absolute() for name, file in config.profile_configs.items()
+        }
+        updates: dict[str, object] = {
+            "root": root,
+            "profile_configs": overlays,
+            "folder_roots": tuple(
+                (path.parent / folder).resolve(strict=preflight) for folder in config.folder_roots
+            ),
+            "room_folders": {
+                room: (path.parent / folder).absolute()
+                for room, folder in config.room_folders.items()
+            },
+        }
         for name, executable in (
             ("runner", config.runner),
             ("checker", config.checker),
@@ -77,7 +99,50 @@ class Settings(BaseModel):
         base = root if root.exists() else root.parent
         if not base.is_dir() or not os.access(base, os.W_OK | os.X_OK):
             raise ValueError
-        return config.model_copy(update=updates)
+        result = config.model_copy(update=updates)
+        if preflight:
+            result.check_workspaces()
+        return result
+
+    def _starting_directory(self) -> Path:
+        gate = self.root / "gate.db"
+        if not gate.exists():
+            return Path.cwd()
+        with closing(sqlite3.connect(gate.as_uri() + "?mode=ro", uri=True)) as control:
+            (generation,) = TypeAdapter(tuple[str]).validate_python(
+                control.execute("SELECT generation FROM grant").fetchone()
+            )
+            path = self.root / generation
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='workspace'").fetchone():
+                    return Path.cwd()
+                (directory,) = TypeAdapter(tuple[str]).validate_python(
+                    db.execute("SELECT directory FROM workspace").fetchone()
+                )
+                return Path(directory)
+
+    def check_workspaces(self) -> None:
+        """Check every configured profile file and effective channel directory offline."""
+        if any(not p.is_file() or not os.access(p, os.R_OK) for p in self.profile_configs.values()):
+            raise ValueError
+        try:
+            cwd = self._starting_directory()
+        except sqlite3.Error as exc:
+            reason = "Could not read the active workspace"
+            raise InvalidFolderError(reason) from exc
+        roots = self.folder_roots or (cwd,)
+        if not all(folder.is_dir() for folder in roots):
+            raise ValueError
+        for room in self.access.rooms:
+            try:
+                _ = checked_directory(self.room_folders.get(room, cwd), roots)
+            except ValueError as exc:
+                reason = f"Default folder unavailable or outside allowed roots for channel {room}"
+                raise InvalidFolderError(reason) from exc
+
+
+class InvalidFolderError(ValueError):
+    """The effective default cannot be used by the active workspace."""
 
 
 class _Identity(BaseModel):
@@ -96,6 +161,10 @@ class Session:
         self.client: Final = client
         self.api: Channels = Channels(client, settings.access, settings.bot)
         self.policy: Policy = Policy.load(settings.profile)
+        self.profiles: Final = {
+            room: RoomProfile(name, Policy.load(name), settings.profile_configs.get(name))
+            for room, name in settings.room_profiles.items()
+        }
         self.settings: Final = settings
         self.queue: Final = SimpleQueue[Dispatch]()
         self.link: Final = Event()
@@ -229,6 +298,9 @@ class Session:
     async def drive(self, gate: Trial, engine: Engine) -> bool:
         """Process receipts, incoming frames and deadlines even during slow runner calls."""
         hub = engine.hub
+        hub.folder_roots = self.settings.folder_roots
+        hub.room_folders = self.settings.room_folders
+        hub.bind_profiles(self.profiles)
         hub.effects.serving = True
         engine.retiring = partial(self.operator.retiring, gate, hub)
 
@@ -354,6 +426,8 @@ def command(args: list[str]) -> None:
         sys.exit("wakki check|serve|transfer|resume|ask wakki.toml [side | call | number action]")
     try:
         config = Settings.load(Path(args[1]), preflight=args[0] == "check")
+    except InvalidFolderError as exc:
+        sys.exit(str(exc))
     except (KeyError, ValueError, OSError):
         sys.exit("Invalid wakki configuration")
     match args:
