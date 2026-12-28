@@ -47,16 +47,20 @@ class Decision(Value):
 class Agenda(Work):
     """Write deadline, occurrence and publication facts in a single transaction."""
 
-    def runner_alert(self, call: CallId, report: Report) -> None:
-        """Record which call needs attention without parsing the warning."""
-        with self._write() as db:
-            _ = db.execute("INSERT INTO runner_alert VALUES (?) ON CONFLICT DO NOTHING", (call,))
-            self._record(db, report)
+    def _record_episode(self, report: Report, episode: str) -> None:
+        event = f"{report.event}:{episode}"
+        self._record(self._db, report.model_copy(update={"event": event}))
 
-    def runner_started(self, call: CallId) -> None:
-        """Clear the current hold but retain the original private report."""
+    def runner_alert(self, call: CallId, report: Report) -> None:
+        """Keep the episode through startup retries until dispatch or manual resume."""
         with self._write() as db:
-            _ = db.execute("DELETE FROM runner_alert WHERE call_id=?", (call,))
+            _ = db.execute(
+                "INSERT INTO runner_alert(call_id) VALUES (?) ON CONFLICT DO NOTHING", (call,)
+            )
+            (episode,) = TypeAdapter(tuple[str]).validate_python(
+                db.execute("SELECT episode FROM runner_alert WHERE call_id=?", (call,)).fetchone()
+            )
+            self._record_episode(report, episode)
 
     def schedule(self, item: Alarm) -> bool:
         """Reject reuse of an externally supplied key for a different registration."""

@@ -42,13 +42,14 @@ from .inspection import Check, Inspector
 from .state import Scan
 from .work import Policy
 
-_VERSION: Final = 23
+_VERSION: Final = 25
 _FOLDER_VERSION: Final = 14
 _WORKSPACE_VERSION: Final = 15
 _INPUT_VERSION: Final = 16
 _PINNED_VERSION: Final = 18
 _NOTICES: Final = {
     "default": "Default folder unavailable. Restore it or send !folder /absolute/path.",
+    "reserved": "Reserved folder unavailable. Restore it or select another folder locally.",
     "choice": "Folder missing or inaccessible. Edit the first line to !folder /absolute/path.",
     "outside": "Folder outside allowed roots. Use !folder /absolute/path with an allowed folder.",
     "restricted": "Assigned folder outside allowed roots. Update folder_roots and restart.",
@@ -181,13 +182,21 @@ def _pinned(db: sqlite3.Connection, version: int, directory: Path) -> bool:
     )
 
 
+def _ledger_version(db: sqlite3.Connection) -> int:
+    (version,) = TypeAdapter(tuple[int]).validate_python(
+        db.execute("PRAGMA user_version").fetchone(), strict=True
+    )
+    if version not in range(_VERSION + 1):
+        reason = f"Unsupported ledger version {version} (supported: 0 to {_VERSION})"
+        raise IncompatibleDatabaseError(reason)
+    return version
+
+
 def saved_folders(
     db: sqlite3.Connection, *, configured: bool
 ) -> tuple[Path, list[tuple[str, Path]]]:
     """Predict the writer's initial bindings without upgrading this read-only snapshot."""
-    (version,) = TypeAdapter(tuple[int]).validate_python(
-        db.execute("PRAGMA user_version").fetchone()
-    )
+    version = _ledger_version(db)
     if version >= _WORKSPACE_VERSION:
         (directory,) = TypeAdapter(tuple[str]).validate_python(
             db.execute("SELECT directory FROM workspace").fetchone()
@@ -226,11 +235,7 @@ def ledger(
         ) as db:
             _ = db.execute("PRAGMA foreign_keys=ON")
             _ = db.execute("PRAGMA synchronous=FULL")
-            version = TypeAdapter(tuple[int]).validate_python(
-                db.execute("PRAGMA user_version").fetchone(), strict=True
-            )[0]
-            if version not in range(_VERSION + 1):
-                raise IncompatibleDatabaseError(version)
+            version = _ledger_version(db)
             mode = TypeAdapter(tuple[str]).validate_python(
                 db.execute("PRAGMA journal_mode=WAL").fetchone()
             )
@@ -415,18 +420,32 @@ class Store(Agenda):
         return None
 
     def _hold_choices(
-        self, choices: dict[str, Path], first: str, outside: set[str], *, reserved: bool
+        self,
+        choices: dict[str, Path],
+        first: str,
+        outside: set[str],
+        local: tuple[Path | None, set[str]] | None,
     ) -> None:
         for request in choices or (first,):
-            notice = "assigned" if reserved else "choice"
-            if not choices:
-                notice = "default"
-            if request in outside:
+            if local is not None and local[0] is None:
+                notice = "reserved"
+            elif request in outside:
                 notice = "outside"
-            if self._db.execute(
-                """INSERT INTO folder_hold VALUES (?,?) ON CONFLICT(request_id)
+            elif local is not None:
+                notice = "assigned"
+            else:
+                notice = "choice" if choices else "default"
+            changed = self._db.execute(
+                """INSERT INTO folder_hold(request_id,notice) VALUES (?,?) ON CONFLICT(request_id)
                    DO UPDATE SET notice=excluded.notice WHERE notice IS NOT excluded.notice""",
                 (request, notice),
+            )
+            if not changed.rowcount:
+                continue
+            if self._db.execute(
+                """UPDATE folder_hold SET notified=json_insert(notified,'$[#]',notice)
+                   WHERE request_id=? AND notice NOT IN (SELECT value FROM json_each(notified))""",
+                (request,),
             ).rowcount:
                 self._folder_notice(request, notice)
 
@@ -457,7 +476,7 @@ class Store(Agenda):
             fallback = self._checked_choice(first, default, outside)
         selection = select_folder(checked, local, fallback)
         if selection is None:
-            self._hold_choices(choices, first, outside, reserved=local is not None)
+            self._hold_choices(choices, first, outside, local)
             return
         selected, folder = selection
         if local or choices:
@@ -737,34 +756,47 @@ class Store(Agenda):
             is not None
         )
 
-    def opening_failed(self, call: CallId, now: float) -> int:
+    def opening_failed(self, key: Assignment, now: float) -> None:
         """Persist a backoff only if the original was never issued."""
         with self._write() as db:
-            row = TypeAdapter(tuple[int] | None).validate_python(
+            call = key.call
+            row = TypeAdapter(tuple[bool, str] | None).validate_python(
                 db.execute(
-                    """INSERT INTO opening SELECT call_id,1,?+1 FROM invocation i WHERE call_id=?
+                    """INSERT INTO opening(call_id,failures,retry)
+                   SELECT call_id,1,?+1 FROM invocation i WHERE call_id=?
                    AND phase='running'
                    AND NOT EXISTS(SELECT 1 FROM dispatch WHERE call_id=i.call_id)
                    ON CONFLICT(call_id) DO UPDATE SET failures=min(4,failures+1),
                    retry=?+CASE WHEN failures>=3 THEN 60 ELSE (1<<failures) END
-                   RETURNING failures""",
+                   RETURNING failures=4,episode""",
                     (now, call, now),
                 ).fetchone()
             )
-            return row[0] if row else 0
+            if row and row[0]:
+                reason = "Input not sent: 4 failed starts. Retrying every 60s."
+                self._record_episode(
+                    Report(
+                        work=key.work,
+                        event=f"run:{call}:start",
+                        content=f"{key.request}/{call}: {reason}",
+                    ),
+                    row[1],
+                )
 
     def resume_opening(self, call: CallId) -> bool:
         """One manual retry budget, only after the unsent attempt budget was exhausted."""
         with self._write() as db:
-            return bool(
-                db.execute(
-                    """DELETE FROM opening WHERE call_id=? AND failures=4 AND call_id IN
+            changed = db.execute(
+                """DELETE FROM opening WHERE call_id=? AND failures=4 AND call_id IN
                    (SELECT call_id FROM invocation JOIN runnable USING(request_id,session_id)
                     WHERE phase='running' AND NOT EXISTS
                     (SELECT 1 FROM dispatch d WHERE d.call_id=invocation.call_id))""",
-                    (call,),
-                ).rowcount
+                (call,),
             )
+            if not changed.rowcount:
+                return False
+            _ = db.execute("DELETE FROM runner_alert WHERE call_id=?", (call,))
+            return True
 
     def due_openings(self, now: float) -> Iterator[Job]:
         """Do not wait for the periodic provider check to retry a failed launch."""

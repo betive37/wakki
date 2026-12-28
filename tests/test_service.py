@@ -139,6 +139,18 @@ rooms = ["{ROOT}"]
     return Settings.load(path)
 
 
+def test_check_rejects_future_active_ledger_without_modifying_it(tmp_path: Path) -> None:
+    settings = config(tmp_path)
+    with trial(settings.root, ACCESS) as gate:
+        _, path, _ = gate.current()
+    with closing(sqlite3.connect(path)) as db:
+        _ = db.execute("PRAGMA user_version=999")
+    before = path.read_bytes()
+    with pytest.raises(SystemExit, match="Unsupported ledger version 999"):
+        service.command(["check", str(tmp_path / "wakki.toml")])
+    assert path.read_bytes() == before
+
+
 def loopback_only(patch: pytest.MonkeyPatch) -> None:
     resolve = socket.getaddrinfo
 

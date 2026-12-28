@@ -20,10 +20,9 @@ from .effects import PausedError, suspend
 from .protocol import Conversation, ProtocolError, Usage, command, prompt
 from .reporting import Lead
 from .store import OutsideRootsError, Store
-from .work import Availability, Result, exited, same_session
+from .work import Availability, ProfileError, Result, exited, same_session
 
 _GRACE: Final = 120
-_START_LIMIT: Final = 4
 
 
 @dataclass(slots=True)
@@ -113,6 +112,7 @@ class Engine:
                     cwd = Path.cwd()
                 except FileNotFoundError:
                     cwd = self.root
+                    cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
                 response = await anyio.run_process(args, cwd=cwd, stderr=DEVNULL, check=False)
             if response.returncode == 0:
                 return Usage.model_validate_json(response.stdout).sample(model)
@@ -151,13 +151,6 @@ class Engine:
         elif sample:
             self.hub.observe(sample)
 
-    def _retry(self, job: Job) -> None:
-        failures = self.hub.opening_failed(job.identity.call, time())
-        if failures == _START_LIMIT:
-            self._warn(
-                job, "start", "Input not sent: 4 failed starts. Retrying every 60s.", held=False
-            )
-
     def _prepare(self, job: Job, directory: Path) -> tuple[Path, list[str]] | None:
         try:
             cwd = self.hub.working_directory(job.identity.work)
@@ -167,10 +160,10 @@ class Engine:
         try:
             options = self.hub.runner_options(job.identity)
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        except (OSError, ValueError) as exc:
-            if isinstance(exc, ValueError):
-                self._warn(job, "options", str(exc))
-            self._retry(job)
+        except (OSError, ProfileError) as exc:
+            if isinstance(exc, ProfileError):
+                self._warn(job, exc.code, str(exc))
+            self.hub.opening_failed(job.identity, time())
             return None
         return cwd, options
 
@@ -235,7 +228,7 @@ class Engine:
                 limit=64 * 1024 * 1024,
             )
         except OSError:
-            self._retry(job)
+            self.hub.opening_failed(key, time())
             return False
         finally:
             del self._opening[key.call]
@@ -246,7 +239,6 @@ class Engine:
             monotonic() + 30,
             cwd,
         )
-        self.hub.runner_started(key.call)
         return True
 
     async def assign(self) -> Job | None:
@@ -345,7 +337,7 @@ class Engine:
                 # that commit neither a prompt nor a stored stop ticket is possible.
                 self.hub.release_unsent(key.call)
             else:
-                self._retry(job)
+                self.hub.opening_failed(key, time())
             return
         await self._confirm(job, result)
 

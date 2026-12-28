@@ -155,6 +155,10 @@ def main() -> None:
             ],
         )
         return
+    run_session()
+
+
+def run_session() -> None:
     model, _, level = option("--model").partition(":")
     provider, _, name = model.partition("/")
     folder = Path(option("--session-dir"))
@@ -172,6 +176,11 @@ def main() -> None:
             encoding="utf-8",
         )
     behavior = selected_behavior()
+    if behavior == "banner":
+        _ = sys.stdout.write("Update available\n")
+        return
+    if behavior == "wrong_level":
+        level = "low" if level != "low" else "high"
     emit("ready")
     for raw in sys.stdin.buffer:
         cmd = Command.model_validate_json(raw)

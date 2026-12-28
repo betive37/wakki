@@ -30,6 +30,7 @@ from .intake import Intake
 from .operator import Operator
 from .reporting import Handler
 from .store import (
+    IncompatibleDatabaseError,
     InvalidFolderError,
     MissingLaunchDirectoryError,
     Store,
@@ -396,6 +397,8 @@ async def serve(settings: Settings, credential: str, stop: asyncio.Event) -> Non
         settings.check_folders()
     except FileNotFoundError:
         sys.exit(_NO_DIRECTORY)
+    except IncompatibleDatabaseError as exc:
+        sys.exit(str(exc))
     except InvalidFolderError as exc:
         _ = sys.stderr.write(f"{exc}\n")
     client = httpx2.AsyncClient(
@@ -442,7 +445,7 @@ def command(args: list[str]) -> None:
         sys.exit("wakki check|serve|transfer|resume|ask wakki.toml [side | call | number action]")
     try:
         config = Settings.load(Path(args[1]), preflight=args[0] == "check")
-    except InvalidFolderError as exc:
+    except (IncompatibleDatabaseError, InvalidFolderError) as exc:
         sys.exit(str(exc))
     except (KeyError, ValueError, OSError):
         sys.exit("Invalid wakki configuration")

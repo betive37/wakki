@@ -17,6 +17,15 @@ Model = Annotated[str, Field(pattern=r"^[\w.-]+/[\w.-]+:[\w-]+$")]
 _STR: Final = TypeAdapter(list[tuple[str]])
 
 
+class ProfileError(ValueError):
+    """Keep retryable profile failures distinct without inspecting their messages."""
+
+    def __init__(self, message: str, *, code: str) -> None:
+        """Expose a stable event code alongside the operator-facing reason."""
+        super().__init__(message)
+        self.code: Final = code
+
+
 class _Header(BaseModel):
     type: str
     id: str | None = None
@@ -195,19 +204,19 @@ class Work(State):
             return []
         if key.model not in profile.policy.models:
             reason = "Reserved model no longer allowed in this channel"
-            raise ValueError(reason)
+            raise ProfileError(reason, code="model-disallowed")
         path = profile.overlay
         if path is None:
             return []
-        if not path.is_file():
-            reason = "Profile configuration unavailable"
-            raise ValueError(reason)
         try:
-            with path.open("rb"):
-                return ["--config", str(path)]
+            if path.is_file():
+                with path.open("rb"):
+                    return ["--config", str(path)]
         except OSError as exc:
             reason = "Profile configuration unreadable"
-            raise ValueError(reason) from exc
+            raise ProfileError(reason, code="profile-unreadable") from exc
+        reason = "Profile configuration unavailable"
+        raise ProfileError(reason, code="profile-unavailable")
 
     def work_for(self, request: RequestId) -> WorkId:
         """Resolve a request through its original session."""
@@ -457,6 +466,7 @@ class Work(State):
                    DO UPDATE SET previous=excluded.previous""",
                 (call,),
             )
+            _ = db.execute("DELETE FROM runner_alert WHERE call_id=?", (call,))
             return True
 
     def _finish_empty(self, result: Result) -> None:

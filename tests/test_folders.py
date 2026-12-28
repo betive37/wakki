@@ -90,6 +90,66 @@ def test_choices(tmp_path: Path) -> None:
             assert hub.folder_for(room) == expected
 
 
+def test_lost_local_reservation_needs_local_reselection(tmp_path: Path) -> None:
+    local = tmp_path / "reserved"
+    local.mkdir()
+    msg = letter()
+    room = msg.source.room
+    with ledger(tmp_path / "ledger") as hub:
+        hub.bind_folders((tmp_path,), {ROOT: tmp_path})
+        hub.finish(hub.begin(Room("discord", msg.source.space, room), "0"), "0")
+        _ = hub.choose_folder(room, local)
+        local.rmdir()
+        hub.accept_owner(msg, ROOT)
+        hub.retry_folders()
+        assert hub.claim() is None
+        [(_, notice)] = hub.warnings()
+        assert "Restore it or select another folder locally" in notice
+        assert "!folder" not in notice
+        _ = hub.choose_folder(room, tmp_path)
+        job = hub.claim()
+        assert job is not None
+        assert hub.working_directory(job.identity.work) == tmp_path
+
+
+def test_restored_reservation_reveals_conflict_once(tmp_path: Path) -> None:
+    local = tmp_path / "reserved"
+    local.mkdir()
+    msg = letter().model_copy(update={"content": f"!folder {tmp_path}\nquestion"})
+    room = msg.source.room
+    with ledger(tmp_path / "ledger") as hub:
+        hub.bind_folders((tmp_path,), {ROOT: tmp_path})
+        hub.finish(hub.begin(Room("discord", msg.source.space, room), "0"), "0")
+        _ = hub.choose_folder(room, local)
+        local.rmdir()
+        hub.accept_owner(msg, ROOT)
+        hub.retry_folders()
+        assert hub.fire(1) == 1
+        assert hub.claim() is None
+        local.mkdir()
+        hub.retry_folders()
+        hub.retry_folders()
+        assert hub.fire(2) == 1
+        assert hub.claim() is None
+    with ledger(tmp_path / "ledger") as hub:
+        hub.bind_folders((tmp_path,), {ROOT: tmp_path})
+        for _cycle in range(5):
+            local.rmdir()
+            hub.retry_folders()
+            local.mkdir()
+            hub.retry_folders()
+            assert hub.fire(3) == 0
+            assert hub.claim() is None
+        notices = [text for _, text in hub.warnings()]
+        assert len(notices) == 2
+        assert any("Reserved folder unavailable" in text for text in notices)
+        assert any("Remove the !folder line" in text for text in notices)
+        _ = hub.choose_folder(room, tmp_path)
+        job = hub.claim()
+        assert job is not None
+        assert hub.working_directory(job.identity.work) == tmp_path
+
+
 def test_discovery_orders_pages_before_choosing(tmp_path: Path) -> None:
     chosen = tmp_path / "one"
     chosen.mkdir()

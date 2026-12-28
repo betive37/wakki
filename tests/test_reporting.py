@@ -171,5 +171,5 @@ def test_live_publication_upgrade(tmp_path: Path) -> None:
         assert hub.forward(lambda e: e.number) == 0
     with closing(sqlite3.connect(path)) as db:
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        assert db.execute("PRAGMA user_version").fetchone() == (23,)
+        assert db.execute("PRAGMA user_version").fetchone() == (25,)
         assert db.execute("SELECT limited FROM part WHERE part_id='p'").fetchone() == (0,)

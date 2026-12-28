@@ -1,16 +1,46 @@
 """Model limits follow a verified channel, never the wording of a message."""
 
+import asyncio
 from itertools import product
 from pathlib import Path
 
 import pytest
 
+from wakki_core.engine import Engine
 from wakki_core.state import Room
 from wakki_core.store import ledger
-from wakki_core.work import Availability, Policy, RoomProfile
+from wakki_core.work import Availability, Policy, ProfileError, RoomProfile
 
 from .peer import ROOT, THREAD
-from .test_engine import POLICY, PRIMARY, SECONDARY, letter
+from .test_engine import EXE, POLICY, PRIMARY, SECONDARY, letter
+
+
+def test_distinct_profile_failures_on_one_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    overlay = tmp_path / "settings"
+    with ledger(tmp_path / "ledger") as hub:
+        hub.bind_profiles({ROOT: RoomProfile("general", POLICY, overlay)})
+        _ = hub.receive(letter(), parent=ROOT)
+        job = hub.claim()
+        assert job is not None
+        engine = Engine(hub, tmp_path, EXE)
+        monkeypatch.setattr("wakki_core.engine.time", lambda: 1.0)
+        assert not asyncio.run(engine.start(job))
+        overlay.touch(mode=0)
+        monkeypatch.setattr("wakki_core.engine.time", lambda: 3.0)
+        assert not asyncio.run(engine.start(job))
+        key = job.identity
+        events = [report.event.rsplit(":", 1) for report in hub.inbox()]
+        assert [event for event, _ in events] == [
+            f"run:{key.call}:profile-unavailable",
+            f"run:{key.call}:profile-unreadable",
+        ]
+        assert events[0][1] == events[1][1]
+        hub.bind_profiles({ROOT: RoomProfile("general", Policy(models=(SECONDARY,)), None)})
+        with pytest.raises(ProfileError, match="no longer allowed") as error:
+            _ = hub.runner_options(key)
+        assert error.value.code == "model-disallowed"
 
 
 def test_capacity_and_parent_matrix(tmp_path: Path) -> None:

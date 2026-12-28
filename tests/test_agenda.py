@@ -1,7 +1,7 @@
 """Exercise the public and private consequences, not the shape of SQL."""
 
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
@@ -31,6 +31,7 @@ from wakki_core.simulation import manual_ledger as ledger
 from wakki_core.simulation import peer
 from wakki_core.state import Room
 from wakki_core.store import Store
+from wakki_core.store import ledger as managed_ledger
 
 DUE: Final = 1800000000
 
@@ -264,9 +265,18 @@ def test_undelivered_alert_once(tmp_path: Path) -> None:
         assert hub.deliver(RoomPeer()) == 1
 
 
+def _schema(db: sqlite3.Connection, folder: Path, version: int) -> None:
+    package = Path(__file__).parents[1] / "wakki_core"
+    db.create_function("initial_policy", 0, lambda: '{"manual":true}')
+    db.create_function("initial_folder", 0, lambda: str(folder))
+    db.create_function("had_folders", 0, lambda: 0)
+    db.create_function("bound_input", 1, str)
+    for script in ("schema.sql", *(f"v{i}.sql" for i in range(2, version + 1))):
+        _ = db.executescript((package / script).read_text(encoding="utf-8"))
+
+
 def test_replay_private_events_from_v20(tmp_path: Path) -> None:
     path = tmp_path / "ledger"
-    package = Path(__file__).parents[1] / "wakki_core"
     old = {
         "undelivered:b": "r/b: 미전달",
         "deferred:p": "게시 재시도 대기: discord:111/222/p 조각 1",
@@ -283,12 +293,7 @@ def test_replay_private_events_from_v20(tmp_path: Path) -> None:
     work = WorkId("w")
     saved = [Report(work=work, event=k, content=v) for k, v in old.items()]
     with closing(sqlite3.connect(path)) as db, db:
-        db.create_function("initial_policy", 0, lambda: '{"manual":true}')
-        db.create_function("initial_folder", 0, lambda: str(tmp_path))
-        db.create_function("had_folders", 0, lambda: 0)
-        db.create_function("bound_input", 1, str)
-        for script in ("schema.sql", *(f"v{i}.sql" for i in range(2, 21))):
-            _ = db.executescript((package / script).read_text(encoding="utf-8"))
+        _schema(db, tmp_path, 20)
         _ = db.execute(
             """INSERT INTO work(work_id,session_id,service,space,room,conversation)
                VALUES ('w','s','discord','111','222','222')"""
@@ -448,11 +453,105 @@ def test_cancel_interrupted_occurrence_and_monitor_refusal(tmp_path: Path) -> No
         assert len(list(hub.inbox())) == 1
 
 
-def test_private_alarm_survives_removal_and_status_is_closed(tmp_path: Path) -> None:
+def test_upgrade_open_episodes_from_v23(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    with closing(sqlite3.connect(path)) as db, db:
+        _schema(db, tmp_path, 23)
+        previous = Store(db)
+        _ = previous.receive(original(DUE))
+        job = previous.claim("single")
+        assert job is not None
+        key = job.identity
+        _ = db.execute("INSERT INTO runner_alert VALUES (?)", (key.call,))
+        _ = db.execute("INSERT INTO opening VALUES (?,4,300)", (key.call,))
+        pending = previous.receive(original(DUE, room="444"), unassigned=True)
+        _ = db.execute("INSERT INTO folder_hold VALUES (?,'assigned')", (pending,))
+        old = Report(work=key.work, event=f"run:{key.call}:profile-unavailable", content="old")
+        previous.report(old)
+        [(receipt, _)] = previous.private_pending()
+        previous.ack_private(receipt)
+    for expected in (2, 0):
+        with ledger(path) as hub:
+            hub.runner_alert(key.call, old.model_copy(update={"content": "new"}))
+            hub.opening_failed(key, 400)
+            events = list(hub.inbox())
+            assert events[0] == old
+            assert len(events) == 3
+            outstanding = list(hub.private_pending())
+            assert len(outstanding) == expected
+            for number, _ in outstanding:
+                hub.ack_private(number)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("SELECT * FROM folder_hold").fetchall() == [
+            (pending, "assigned", '["assigned"]')
+        ]
+        assert db.execute("SELECT failures,retry FROM opening").fetchone() == (4, 460)
+    [backup] = tmp_path.glob("ledger.*.v23")
+    with closing(sqlite3.connect(backup)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (23,)
+        assert db.execute("SELECT * FROM opening").fetchone() == (key.call, 4, 300)
+
+
+def test_runner_alert_episodes(tmp_path: Path) -> None:
+    causes = {
+        "response": "resume",
+        "resume": "settlement",
+        "profile-unavailable": "session",
+    }
+    cases = product(causes, (False, True), (False, True), (False, True))
+    for i, (code, different, reopen, restart) in enumerate(cases):
+        path = tmp_path / str(i)
+        with ExitStack() as stack:
+            hub = stack.enter_context(managed_ledger(path))
+            _ = hub.receive(original(DUE - 30))
+            job = hub.claim()
+            assert job is not None
+            key = job.identity
+            first = Report(work=key.work, event=f"run:{key.call}:{code}", content="first")
+            hub.runner_alert(key.call, first)
+            [(receipt, _)] = hub.private_pending()
+            hub.ack_private(receipt)
+            if reopen:
+                assert hub.issue(key, tmp_path / "session", 1)
+            if restart:
+                stack.close()
+                hub = stack.enter_context(managed_ledger(path))
+            next_code = causes[code] if different else code
+            again = Report(work=key.work, event=f"run:{key.call}:{next_code}", content="again")
+            hub.runner_alert(key.call, again)
+            hub.runner_alert(key.call, again.model_copy(update={"content": "reworded"}))
+            expected = ["first", "again"] if different or reopen else ["first"]
+            assert [r.content for r in hub.inbox()] == expected
+            assert len(list(hub.private_pending())) == int(different or reopen)
+
+
+def test_opening_alert_rearms_after_resume(tmp_path: Path) -> None:
     path = tmp_path / "ledger"
     with ledger(path) as hub:
-        _ = hub.receive(original(DUE - 30))
+        _ = hub.receive(original(DUE))
         job = hub.claim("single")
+        assert job is not None
+    for turn in range(2):
+        with ledger(path) as hub:
+            if turn:
+                assert hub.resume_opening(job.identity.call)
+            for attempt in range(6):
+                hub.opening_failed(job.identity, attempt * 100)
+                assert len(list(hub.private_pending())) == int(attempt >= 3)
+            [(number, _)] = hub.private_pending()
+            hub.ack_private(number)
+        with ledger(path) as hub:
+            hub.opening_failed(job.identity, 700)
+            assert not list(hub.private_pending())
+            assert len(list(hub.inbox())) == turn + 1
+
+
+def test_private_alarm_survives_removal_and_status_is_closed(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    with managed_ledger(path) as hub:
+        _ = hub.receive(original(DUE - 30))
+        job = hub.claim()
         assert job is not None
         hub.runner_alert(
             job.identity.call, Report(work=job.identity.work, event="err", content="종료")
@@ -460,7 +559,7 @@ def test_private_alarm_survives_removal_and_status_is_closed(tmp_path: Path) -> 
         [held] = TypeAdapter(list[Card]).validate_json(snapshot(path))
         assert held.agent == "gone"
         assert not held.live
-        hub.runner_started(job.identity.call)
+        assert hub.issue(job.identity, tmp_path / "session", 1)
         [resumed] = TypeAdapter(list[Card]).validate_json(snapshot(path))
         assert resumed.live
         assert resumed.agent == "working"

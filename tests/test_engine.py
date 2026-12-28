@@ -309,6 +309,40 @@ async def test_stop_and_planned_restart_cap(
         assert following.identity.request != job.identity.request
 
 
+@pytest.mark.parametrize("behavior", ["banner", "wrong_level"])
+@pytest.mark.anyio
+async def test_pre_dispatch_retries_share_one_alert_episode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, behavior: str
+) -> None:
+    monkeypatch.setenv("PEER_BEHAVIOR", behavior)
+    now = 61
+    monkeypatch.setattr("wakki_core.engine.time", lambda: now)
+    with ledger(tmp_path / "ledger") as hub:
+        _ = register(hub)
+        engine = Engine(hub, tmp_path, EXE)
+        job = await launch(engine)
+        for attempt in range(8):
+            if attempt:
+                now += 61
+                assert await launch(engine) == job
+            assert hub.issued(job.identity.call) is None
+            if attempt < 3:
+                assert not hub.resume_opening(job.identity.call)
+            events = [report.event.split(":")[2] for report in hub.inbox()]
+            assert events == (["response"] if attempt < 3 else ["response", "start"])
+            pending = list(hub.private_pending())
+            assert len(pending) == int(attempt in (0, 3))
+            for number, _ in pending:
+                hub.ack_private(number)
+        assert hub.resume_opening(job.identity.call)
+        assert await launch(engine) == job
+        assert [r.event.split(":")[2] for r in hub.inbox()] == ["response", "start", "response"]
+        monkeypatch.setenv("PEER_BEHAVIOR", "success")
+        now += 61
+        assert await launch(engine) == job
+        assert len(recorded(tmp_path, job)) == 1
+
+
 @pytest.mark.anyio
 async def test_other_failure_never_changes_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
