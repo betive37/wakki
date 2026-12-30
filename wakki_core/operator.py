@@ -118,20 +118,16 @@ def _done(number: str, value: object) -> str:
 
 
 def _resume(db: sqlite3.Connection, hub: Store, call: CallId) -> bool:
-    rows = db.execute(
-        """SELECT 1 FROM invocation i JOIN dispatch d USING(call_id)
-        JOIN request r USING(request_id) WHERE call_id=? AND phase='running'
-        AND NOT EXISTS (SELECT 1 FROM stopped s WHERE (s.service,s.space,s.room,s.message)=
-            (r.service,r.space,r.room,r.message))
-        AND NOT EXISTS (SELECT 1 FROM removed m WHERE (m.service,m.space,m.room)=
-            (r.service,r.space,r.room))""",
-        (call,),
-    ).fetchall()
-    if not rows:
+    row = TypeAdapter(tuple[bool] | None).validate_python(
+        db.execute(
+            """SELECT checked FROM invocation JOIN dispatch USING(call_id)
+               JOIN standing USING(request_id) WHERE call_id=? AND phase='running' AND alive""",
+            (call,),
+        ).fetchone()
+    )
+    if row is None:
         return hub.resume_opening(call)
-    if not db.execute(
-        "SELECT 1 FROM runnable JOIN invocation USING(request_id) WHERE call_id=?", (call,)
-    ).fetchone():
+    if not row[0]:
         raise _PendingError
     return hub.resume_failure(call)
 
@@ -148,11 +144,6 @@ def _agenda(hub: Store, action: str, raw: str) -> object:
         return hub.fulfill(proof.key, proof.proof)
     if action == "question":
         return hub.question(_Part.model_validate_json(raw).part)
-    if action == "resolve":
-        decision = _Decision.model_validate_json(raw)
-        if hub.grounds(decision.part, decision.proof) is None:
-            raise _PendingError
-        return hub.resolve(decision.part, decision.proof, by=decision.by)
     raise ValueError(action)
 
 
@@ -167,21 +158,7 @@ class Operator:
     online: bool = False
     draining: bool = False
 
-    def _change(self, hub: Store, db: sqlite3.Connection, action: str, raw: str) -> object:
-        if action == "resume":
-            return _resume(db, hub, _Call.model_validate_json(raw).call)
-        if action == "shelve":
-            target = _Target.model_validate_json(raw)
-            return hub.shelve(target.work, target.part)
-        if action == "release":
-            target = _Target.model_validate_json(raw)
-            return hub.release(target.work, target.part)
-        if action == "reconcile":
-            target = _Target.model_validate_json(raw)
-            return hub.recheck(target.work, target.part)
-        return _agenda(hub, action, raw)
-
-    def _apply(self, hub: Store, db: sqlite3.Connection, action: str, raw: str) -> object:
+    def _apply(self, hub: Store, action: str, raw: str) -> object:
         if action == "folder":
             choice = _Folder.model_validate_json(raw)
             return hub.choose_folder(choice.room, Path(choice.folder))
@@ -199,15 +176,12 @@ class Operator:
             profile = _Profile.model_validate_json(raw)
             hub.configure(profile.work, profile.policy)
             return profile.policy
-        return self._change(hub, db, action, raw)
-
-    @staticmethod
-    def _await_room(hub: Store, raw: str) -> None:
-        if not hub.reachable(requests.Edit.model_validate_json(raw).part):
-            raise _PendingError
+        return _agenda(hub, action, raw)
 
     def _edit(self, gate: Trial, hub: Store, number: str, raw: str) -> None:
         item = requests.Edit.model_validate_json(raw)
+        if not hub.reachable(item.part):
+            raise _PendingError
         room, message, work = hub.edit_target(item.part)
         control = gate.control
         sender = Sender(self.api, hub.known, before_post=gate.ready)
@@ -232,15 +206,13 @@ class Operator:
             saved = sender.edit(
                 room, message, item.content, partial(self._permit, gate, number, sent)
             )
-        except DeferredError as exc:
-            if exc.limited:
+        except (DeferredError, ConnectionError, httpx2.TransportError, ValidationError) as exc:
+            if isinstance(exc, DeferredError) and exc.limited:
                 self._limit(control, item.part, number, exc.seconds, sent=bool(sent))
                 return
+            delay = exc.seconds if isinstance(exc, DeferredError) else 2
             counted = bool(sent) or baseline is not None
-            self._failed_edit(control, number, failures, delay=exc.seconds, counted=counted)
-        except (ConnectionError, httpx2.TransportError, ValidationError):
-            counted = bool(sent) or baseline is not None
-            self._failed_edit(control, number, failures, delay=2, counted=counted)
+            self._failed_edit(control, number, failures, delay=delay, counted=counted)
         except RefusedError:
             self._complete(control, number, unknown=corrected)
         else:
@@ -498,18 +470,30 @@ class Operator:
                 raise _PendingError
 
     def _request(self, gate: Trial, hub: Store, number: str, action: str, raw: str) -> str:
-        if action in ("reconcile", "shelve", "release") and "target" in json.loads(raw):
+        change = {"shelve": hub.shelve, "release": hub.release, "reconcile": hub.recheck}.get(
+            action
+        )
+        if change is not None and "target" in json.loads(raw):
             return _done(number, self._control(gate, hub, action, raw))
         if action == "remote":
             return _done(number, self._remote(gate, hub, number, raw))
-        if action == "resolve":
-            order = _Decision.model_validate_json(raw)
+        order = _Decision.model_validate_json(raw) if action == "resolve" else None
+        if order is not None:
             self._confirm(hub, hub.grounds(order.part, order.proof))
 
         def apply(db: sqlite3.Connection) -> str:
             if action == "notice":
                 return _done(number, notices.accept(db, number, raw))
-            return _done(number, self._apply(hub, db, action, raw))
+            if action == "resume":
+                return _done(number, _resume(db, hub, _Call.model_validate_json(raw).call))
+            if change is not None:
+                target = _Target.model_validate_json(raw)
+                return _done(number, change(target.work, target.part))
+            if order is not None:
+                if hub.grounds(order.part, order.proof) is None:
+                    raise _PendingError
+                return _done(number, hub.resolve(order.part, order.proof, by=order.by))
+            return _done(number, self._apply(hub, action, raw))
 
         return hub.apply_once(number, action + ":" + raw, apply)
 
@@ -547,7 +531,6 @@ class Operator:
         limited = False
         try:
             if request[1] == "edit":
-                self._await_room(hub, request[2])
                 self._edit(gate, hub, number, request[2])
                 return
             result = self._run(gate, hub, request)

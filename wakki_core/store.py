@@ -861,7 +861,8 @@ class Store(Agenda):
                 return False
             changed = db.execute(
                 """UPDATE invocation SET phase='answered' WHERE call_id=? AND phase='running'
-                   AND request_id IN (SELECT request_id FROM standing WHERE alive)""",
+                   AND EXISTS (SELECT 1 FROM standing r
+                               WHERE r.request_id=invocation.request_id AND r.alive)""",
                 (identity.call,),
             )
             if not changed.rowcount:
@@ -1090,7 +1091,7 @@ class Store(Agenda):
         try:
             evidence = self._evidence(sink, post)
         except ReadDeferredError as exc:
-            self._defer_read(post, exc.seconds, limited=True)
+            self._defer_read(post, exc.seconds, limit="history")
             return
         except RefusedError:
             evidence = False
@@ -1107,13 +1108,23 @@ class Store(Agenda):
         else:
             self._defer_read(post, 60)
 
-    def _defer_read(self, post: Post, seconds: float, *, limited: bool = False) -> None:
+    def _defer_read(
+        self, post: Post, seconds: float, *, limit: Literal["history", "send"] | None = None
+    ) -> None:
         with self._write() as db:
             until = time() + seconds
+            if limit == "history":
+                # Recovery scans read the same message list as delivery reconciliation.
+                key = post.source
+                _ = db.execute(
+                    """UPDATE boundary SET retry=max(retry,?)
+                       WHERE (service,space,room)=(?,?,?)""",
+                    (until, key.service, key.space, key.room),
+                )
             _ = db.execute(
                 """UPDATE part SET retry=max(retry,?),limited=max(limited,?)
                    WHERE part_id=? AND posted IS NULL""",
-                (until, until if limited else 0, post.part),
+                (until, until if limit else 0, post.part),
             )
 
     def _unknown(self, post: Post, report: Report) -> None:
@@ -1199,12 +1210,12 @@ class Store(Agenda):
         except ReadDeferredError as exc:
             # The search resumes where it stopped, so a rate limit is not a failed search.
             with self._write() as db:
-                self._defer_read(post, max(1, exc.seconds), limited=True)
+                self._defer_read(post, max(1, exc.seconds), limit="history")
                 self._record(db, unknown)
             return False
         except DeferredError as exc:
             with self._write() as db:
-                self._defer_read(post, exc.seconds, limited=exc.limited)
+                self._defer_read(post, exc.seconds, limit="send" if exc.limited else None)
                 self._record(
                     db,
                     Report(

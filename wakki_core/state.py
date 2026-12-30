@@ -248,16 +248,19 @@ class State:
 
     def unfinished(self, room: Room) -> Iterator[Letter]:
         """Recheck unsent originals, including those already behind the cursor."""
+        # Start with the open queues, not every original in the room's history.
         rows = self._db.execute(
-            """SELECT letter FROM owner_input r WHERE (service,space,room)=(?,?,?)
+            """WITH due(request_id) AS (
+                   SELECT request_id FROM refresh
+                   UNION SELECT request_id FROM request INDEXED BY unfinished WHERE finished=0
+                   UNION SELECT request_id FROM pending_batch
+                       JOIN publication USING(batch_id) JOIN sendable USING(batch_id)
+               )
+               SELECT letter FROM due CROSS JOIN owner_input r USING(request_id)
+               WHERE (service,space,room)=(?,?,?)
                AND NOT EXISTS (SELECT 1 FROM stopped s WHERE
                (s.service,s.space,s.room,s.message)=(r.service,r.space,r.room,r.message))
-               AND (r.request_id IN (SELECT request_id FROM refresh) OR NOT EXISTS (
-               SELECT 1 FROM invocation i WHERE i.request_id=r.request_id
-               AND i.phase='answered') OR EXISTS (
-               SELECT 1 FROM route i JOIN part USING(batch_id) JOIN sendable USING(batch_id)
-               WHERE i.request_id=r.request_id AND posted IS NULL
-               AND i.batch_id IN (SELECT batch_id FROM pending_batch)))""",
+               ORDER BY r.message""",
             room.keys,
         ).fetchall()
         for (raw,) in _STRINGS.validate_python(rows):
