@@ -16,7 +16,7 @@ from pydantic import BaseModel, TypeAdapter
 from wakki_core.board import Card, snapshot
 from wakki_core.domain import Answer, Assignment, Job, Post, Receipt
 from wakki_core.engine import Engine
-from wakki_core.protocol import Conversation
+from wakki_core.protocol import Conversation, ToolCall
 from wakki_core.simulation import FakeDiscord
 from wakki_core.store import Store
 from wakki_core.trial import Trial, trial
@@ -33,6 +33,7 @@ _EXPECT: Final = {
     "spawned": "RRR",
     "ready": "RRR",
     "set_auto_retry": "RRR",
+    "set_host_tools": "RRR",
     "intent": "CCC",
     "get_state": "CCC",
     "prompt": "CCC",
@@ -62,7 +63,7 @@ async def at_frame(engine: Engine, target: str) -> None:
     original = Conversation.receive
     reached: list[str] = []
 
-    def observe(rpc: Conversation, raw: bytes) -> bytes | Path | Result | None:
+    def observe(rpc: Conversation, raw: bytes) -> bytes | Path | Result | ToolCall | None:
         frame = Frame.model_validate_json(raw)
         reached.append(frame.command or frame.type)
         return original(rpc, raw)
@@ -145,7 +146,7 @@ async def interrupt(root: Path, stage: str, mode: Mode) -> None:
             if mode == "crash":
                 os._exit(_CRASH)
             assert await engine.quiesce(0)
-            if stage in {"spawned", "ready", "set_auto_retry"}:
+            if stage in {"spawned", "ready", "set_auto_retry", "set_host_tools"}:
                 assert not list(hub.running())
                 assert not list(hub.inbox())
         if mode == "transfer":

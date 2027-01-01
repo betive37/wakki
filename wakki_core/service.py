@@ -314,6 +314,7 @@ class Session:
         hub.bind_profiles(self.profiles)
         hub.effects.serving = True
         engine.client = self.client
+        engine.handler = self.settings.handler
         engine.retiring = partial(self.operator.retiring, gate, hub)
 
         hub.effects.connected = partial(self._admit, gate)

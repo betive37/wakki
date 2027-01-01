@@ -15,11 +15,11 @@ from uuid import UUID
 import anyio
 from pydantic import ValidationError
 
-from . import inbound
+from . import actions, inbound
 from .domain import Assignment, CallId, Job, Letter, Report
 from .effects import PausedError, suspend
-from .protocol import Conversation, ProtocolError, Usage, Workspace, command, prompt
-from .reporting import Lead
+from .protocol import Conversation, ProtocolError, ToolCall, Usage, Workspace, command, prompt
+from .reporting import Handler, Lead
 from .store import OutsideRootsError, Store
 from .work import Availability, ProfileError, Result, exited, same_session
 
@@ -72,6 +72,7 @@ class Engine:
         """Only the ledger writer consumes process events."""
         self.hub: Final = hub
         self.client: httpx2.AsyncClient | None = None
+        self.handler: Handler = "work"
         self.retiring: Callable[[Assignment], AbstractContextManager[None]] = lambda _: (
             nullcontext()
         )
@@ -412,6 +413,16 @@ class Engine:
             elif isinstance(event, Path):
                 _ = self.hub.effects.submit(
                     f"dispatch:{key.call}", partial(self._dispatch, live, event)
+                )
+            elif isinstance(event, ToolCall):
+                text, error = actions.result(self.hub, key, self.handler, event.arguments)
+                live.write(
+                    command(
+                        "host_tool_result",
+                        event.id,
+                        isError=error,
+                        result={"content": [{"type": "text", "text": text}]},
+                    )
                 )
             elif isinstance(event, Result):
                 self.hub.capture(event)

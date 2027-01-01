@@ -110,6 +110,19 @@ wakki ask wakki.toml "$(uuidgen)" alerts    < /dev/null   # things that need a l
 
 </details>
 
+### Reminders, deadlines and questions
+
+Ask “Remind me in ten minutes” or “Remind me at 9 AM.” The agent uses the
+server's local time unless you specify a time zone. A timer posts in the
+original room. A promise posts a deadline warning unless you record proof of
+fulfillment with `fulfill` or cancel it. A reply alone is not proof.
+
+The agent can also send progress updates and ask a question with up to five
+buttons. A click records your choice, not a new instruction. These two actions
+require the default `work` handler. Use an OMP runner with RPC host tools
+(`set_host_tools`). The `wakki` tool is scoped to the current owner message
+and grants no shell or file access.
+
 ### Files
 
 wakki downloads up to four files from your message, up to 8 MiB each and

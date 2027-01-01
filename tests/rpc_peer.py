@@ -8,7 +8,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from wakki_core.trial import Side, request
 
@@ -17,6 +17,22 @@ class Command(BaseModel):
     id: str
     type: str
     message: str = ""
+
+
+def tools(path: Path, provider: str, name: str) -> None:
+    emit(
+        "message_end",
+        messageId="msg-1",
+        message={"role": "assistant", "provider": provider, "model": name, "stopReason": "toolUse"},
+    )
+    with (path.parent / "results").open("a", encoding="utf-8") as file:
+        for i, args in enumerate(os.environ["PEER_ACTIONS"].splitlines()):
+            args_json = TypeAdapter(JsonValue).validate_json(args)
+            emit("host_tool_call", id=str(i), toolName="wakki", arguments=args_json)
+            raw = sys.stdin.buffer.readline()
+            result = Command.model_validate_json(raw)
+            assert (result.type, result.id) == ("host_tool_result", str(i))
+            _ = file.write(raw.decode())
 
 
 def emit(kind: str, **data: object) -> None:
@@ -63,6 +79,9 @@ def respond(cmd: Command, path: Path, provider: str, name: str, behavior: str) -
     message = TypeAdapter(dict[str, str]).validate_json(cmd.message)
     if behavior == "barrier":
         wait_for_release()
+    if behavior == "tools":
+        tools(path, provider, name)
+        behavior = "once"
     if behavior == "disconnect" or (behavior == "once" and "previous" not in message):
         return False
     if behavior == "transfer_once" and not (path.parents[2] / "switched").exists():
@@ -104,6 +123,10 @@ def respond(cmd: Command, path: Path, provider: str, name: str, behavior: str) -
         agentInvoked=True,
         sessionSettled=False,
     )
+    return settle(path, provider, name, behavior)
+
+
+def settle(path: Path, provider: str, name: str, behavior: str) -> bool:
     if behavior == "unsettled":
         return False
     if behavior == "wait_after_result":
@@ -184,7 +207,7 @@ def run_session() -> None:
     emit("ready")
     for raw in sys.stdin.buffer:
         cmd = Command.model_validate_json(raw)
-        if cmd.type == "set_auto_retry":
+        if cmd.type in ("set_auto_retry", "set_host_tools"):
             emit("response", command=cmd.type, id=cmd.id, success=True)
         elif cmd.type == "get_state":
             emit(
