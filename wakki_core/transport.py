@@ -191,14 +191,14 @@ class Channels:
                 return
             # Something may have arrived above the first page during the interruption.
 
-    def show_choice(self, room: str, message: str, code: str, label: str) -> bool:
-        """Replace all options with the disabled selection. Return whether to retry."""
+    def show_choice(self, room: str, message: str, code: str, label: str | None) -> bool:
+        """Keep only the disabled selection, or remove the buttons on stop."""
         button = {"type": 2, "style": 3, "label": label, "custom_id": code, "disabled": True}
         try:
             result = self.request(
                 "PATCH",
                 f"channels/{room}/messages/{message}",
-                json={"components": [{"type": 1, "components": [button]}]},
+                json={"components": [{"type": 1, "components": [button]}] if label else []},
             )
         except httpx2.TransportError:
             return True

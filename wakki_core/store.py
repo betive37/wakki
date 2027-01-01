@@ -1,5 +1,6 @@
 """Single writer for all persistent changes, including the public send boundary."""
 
+import json
 import os
 import sqlite3
 from collections.abc import Generator, Iterator
@@ -555,6 +556,41 @@ class Store(Agenda):
                 self._resolve_folder(scan.room.room)
                 self._resolve_stops(scan.room.room)
 
+    def _reply_chain(self, command: str, posted: str) -> tuple[set[str], bool]:
+        """Follow the receipted call and its selected questions, not the latest room job."""
+        rows = self._db.execute(
+            """WITH RECURSIVE posts AS (
+                   SELECT part_id,posted,coalesce(p.call_id,g.call_id) AS call_id
+                   FROM part JOIN publication p USING(batch_id)
+                   LEFT JOIN progress g USING(report_id)
+               ), chain(request_id,call_id) AS (
+                   SELECT i.request_id,i.call_id FROM posts JOIN invocation i USING(call_id)
+                   WHERE posted=?
+                   AND i.session_id=(SELECT session_id FROM request WHERE request_id=?)
+                   UNION
+                   SELECT q.follow_up,i.call_id FROM chain JOIN posts USING(call_id)
+                   JOIN question q USING(part_id) LEFT JOIN invocation i ON i.request_id=q.follow_up
+                   WHERE q.follow_up IS NOT NULL
+               )
+               SELECT DISTINCT chain.request_id,posts.part_id FROM chain
+               LEFT JOIN posts USING(call_id)""",
+            (posted, command),
+        ).fetchall()
+        targets: set[str] = set()
+        closed = False
+        for request, part in TypeAdapter(list[tuple[str, str | None]]).validate_python(rows):
+            targets.add(request)
+            if part is None:
+                continue
+            if self._db.execute(
+                """UPDATE question SET reply=?,paint_due=0 WHERE part_id=?
+                   AND reply IS NULL AND choice IS NULL
+                   AND EXISTS (SELECT 1 FROM button WHERE part_id=question.part_id)""",
+                (command, part),
+            ).rowcount:
+                closed = True
+        return targets, closed
+
     def _resolve_stops(self, room: str) -> None:
         commands = self._db.execute(
             """SELECT request_id,letter,stop_ref FROM runnable
@@ -565,6 +601,7 @@ class Store(Agenda):
         for request, raw, reply in _HELD.validate_python(commands):
             self._accept_choices()
             ref = reply
+            chain, closed = self._reply_chain(request, reply) if reply else (set[str](), False)
             key = Letter.model_validate_json(raw).source
             _ = self._db.execute(
                 """UPDATE invocation SET phase='replaced' WHERE request_id=? AND phase='running'
@@ -579,20 +616,21 @@ class Store(Agenda):
                    LEFT JOIN invocation i ON i.request_id=r.request_id AND i.phase='running'
                    WHERE r.session_id=(SELECT session_id FROM request WHERE request_id=?)
                    AND r.alive AND r.checked AND r.stop_ref IS NULL
-                   AND (length(o.effective),o.effective)<(length(?2),?2)
-                   AND (?3!='' OR NOT EXISTS (SELECT 1 FROM invocation live
-                        WHERE live.session_id=r.session_id AND live.phase='running'
-                        AND live.request_id!=r.request_id))
-                   AND (?3='' OR coalesce(r.letter->>'$.original',r.message)=?3 OR EXISTS (
-                     SELECT 1 FROM publication p JOIN part USING(batch_id)
-                     WHERE p.request_id=r.request_id AND posted=?3))
+                   AND (r.request_id IN (SELECT value FROM json_each(?4)) OR (
+                       (length(o.effective),o.effective)<(length(?2),?2)
+                       AND (?3!='' OR NOT EXISTS (SELECT 1 FROM invocation live
+                            WHERE live.session_id=r.session_id AND live.phase='running'
+                            AND live.request_id!=r.request_id))
+                       AND (?3='' OR coalesce(r.letter->>'$.original',r.message)=?3 OR EXISTS (
+                         SELECT 1 FROM publication p JOIN part USING(batch_id)
+                         WHERE p.request_id=r.request_id AND posted=?3 AND p.tick_id IS NOT NULL))))
                    AND (NOT r.finished OR EXISTS (
                      SELECT 1 FROM publication p JOIN pending_batch USING(batch_id)
                      WHERE p.request_id=r.request_id AND call_id IS NOT NULL))
                    ORDER BY i.call_id IS NULL,r.finished DESC,length(r.message),r.message""",
-                (request, key.message, ref),
+                (request, key.message, ref, json.dumps(list(chain))),
             ).fetchall()
-            note = "멈출 일이 없습니다."
+            note = "질문의 선택 버튼을 닫았습니다." if closed else "멈출 일이 없습니다."
             targets = TypeAdapter(list[tuple[str, str | None]]).validate_python(candidates)
             for source, folder in targets:
                 letter = _TASK.validate_json(source)
@@ -601,9 +639,10 @@ class Store(Agenda):
                     if choice is not None and _body(body) is None:
                         continue
                 self.stop(letter.source)
-                ref = letter.source.message
                 note = "멈춤을 요청했습니다. 이미 보낸 답은 도착할 수 있습니다."
-                break
+                if not chain:
+                    ref = letter.source.message
+                    break
             if (
                 not ref
                 and self._db.execute(

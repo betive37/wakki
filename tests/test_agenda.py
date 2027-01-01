@@ -177,6 +177,45 @@ def test_first_answer_continues_once(tmp_path: Path) -> None:
             )
 
 
+def test_stop_follows_only_the_receipted_call(tmp_path: Path) -> None:
+    cases = list(product(("waiting", "running", "posting"), (False, True)))
+    for n, (state, reply_to_final) in enumerate(cases + cases[::-1]):
+        sink = RoomPeer(DUE - 10)
+        with ledger(tmp_path / str(n)) as hub:
+            owner = original(DUE - 30)
+            _ = hub.receive(owner)
+            job = hub.claim("single")
+            assert job
+            progress = Progress(call=job.identity.call, event="ask", content="?", buttons=("go",))
+            _ = hub.progress(progress, handler="work")
+            assert hub.deliver(sink) == 1
+            [question] = sink.sent
+            target = owner.source.model_copy(update={"message": question.message})
+            [(code, _label)] = options(question.post.part, ("go",))
+            assert hub.answer(Answer(identity=job.identity, parts=("first",)))
+            assert hub.deliver(sink) == 1
+            ref = sink.sent[-1].message if reply_to_final else question.message
+            assert hub.press(target, code, number(DUE - 7))
+            child = hub.claim("single") if state != "waiting" else None
+            if state == "posting":
+                assert child
+                assert hub.answer(Answer(identity=child.identity, parts=("not sent",)))
+            unrelated = hub.receive(original(DUE - 5))
+            stop = original(DUE - 1).model_copy(update={"content": "멈춰"})
+            hub.accept_owner(stop, None, reply=ref)
+            hub.accept_owner(stop, None, reply=ref)
+            if state == "running":
+                assert child
+                assert hub.stopped(child.identity.call)
+            assert hub.fire(DUE) == 1
+            assert hub.deliver(sink) == 1
+            assert "멈춤을 요청" in sink.sent[-1].post.body
+            assert not hub.deliver(sink)
+            other = hub.claim("single")
+            assert other
+            assert other.identity.request == unrelated
+
+
 def test_two_decisions_one_owner_letter_and_click_races(tmp_path: Path) -> None:
     with ledger(tmp_path / "ledger") as hub:
         sink = RoomPeer()

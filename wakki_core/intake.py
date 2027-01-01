@@ -412,7 +412,7 @@ class Intake:
             self.hub.accept_owner(letter, self._parents.get(key.room), edit=True, reply=item.reply)
         return True
 
-    def _paint(self, room: str, message: str, code: str, label: str) -> None:
+    def _paint(self, room: str, message: str, code: str, label: str | None) -> None:
         retry = self.api.show_choice(room, message, code, label)
         self.hub.painted(code, retry=retry)
 

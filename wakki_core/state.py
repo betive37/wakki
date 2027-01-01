@@ -431,21 +431,23 @@ class State:
             )
             return bool(update.rowcount)
 
-    def unpainted(self) -> Iterator[tuple[str, str, str, str]]:
-        """Only confirmed clicks need a component edit. Never store the callback token."""
+    def unpainted(self) -> Iterator[tuple[str, str, str, str | None]]:
+        """A closed question has no selected label. Never store the callback token."""
         rows = self._db.execute(
-            """SELECT room,posted,code,label FROM question q JOIN button b ON b.code=q.choice
+            """SELECT room,posted,coalesce(code,q.part_id),label FROM question q
+               LEFT JOIN button b ON b.code=q.choice
                JOIN part p ON p.part_id=q.part_id JOIN route USING(batch_id)
-               JOIN request USING(request_id) WHERE paint_due<=? AND posted=clicked_on""",
+               JOIN request USING(request_id) WHERE paint_due<=? AND posted IS NOT NULL
+               AND (posted=clicked_on OR q.reply IS NOT NULL)""",
             (time(),),
         ).fetchall()
-        yield from TypeAdapter(list[tuple[str, str, str, str]]).validate_python(rows)
+        yield from TypeAdapter(list[tuple[str, str, str, str | None]]).validate_python(rows)
 
     def painted(self, code: str, *, retry: bool) -> None:
         """Retry an idempotent display edit, not the selected task."""
         with self._write() as db:
             _ = db.execute(
-                "UPDATE question SET paint_due=? WHERE choice=?",
+                "UPDATE question SET paint_due=? WHERE coalesce(choice,part_id)=?",
                 (time() + 30 if retry else None, code),
             )
 

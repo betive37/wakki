@@ -105,7 +105,9 @@ required for delivery or proof that the job finished.
 
 Send `stop`, `멈춰`, `!stop` or `!멈춰` on its own to stop the current
 request in this room. Reply to a particular message to target a queued
-request instead. The two plain commands ignore case, surrounding whitespace
+request instead. Replying to a bot message stops that task and work continued
+from its buttons. If only an open question remains, wakki closes its buttons.
+The two plain commands ignore case, surrounding whitespace
 and trailing periods or exclamation marks. Sentences and messages with files
 are not stop commands. A send already in flight may still arrive. Editing
 a stop command after it has taken effect does not undo it.

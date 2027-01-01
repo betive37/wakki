@@ -224,6 +224,36 @@ def test_stop_reply_and_post_boundary(tmp_path: Path, state: str) -> None:
         assert (hub.claim("test") is None) == (state == "waiting")
 
 
+def test_reply_stop_closes_finished_question(tmp_path: Path) -> None:
+    net = Network()
+    path = tmp_path / "ledger"
+    with net.client() as client, manual_ledger(path) as hub:
+        intake = Intake(hub, Channels(client, ACCESS, BOT), after="0")
+        intake.recover()
+        job = hub.claim("test")
+        assert job
+        assert hub.answer(Answer(identity=job.identity, parts=("choose",), buttons=("go",)))
+        intake.pump()
+        question = net.messages[ROOT][0]
+        command = dict(row(ROOT, str(FIRST + 3000), "멈춰"), guild_id=GUILD, type=19)
+        command["message_reference"] = {"message_id": question["id"]}
+        intake.event("MESSAGE_CREATE", json.dumps(command))
+        assert not list(hub.decisions())
+        assert not hub.press(
+            job.letter.source.model_copy(update={"message": question["id"]}), _code(net, 0), "999"
+        )
+    with net.client() as client, manual_ledger(path) as hub:
+        intake = Intake(hub, Channels(client, ACCESS, BOT), after="0")
+        intake.recover()
+        intake.event("MESSAGE_CREATE", json.dumps(command))
+        assert hub.fire(1) == 1
+        intake.pump()
+        assert question["components"] == []
+        assert not list(hub.unpainted())
+        assert [p["content"] for p in net.sent] == ["choose", "질문의 선택 버튼을 닫았습니다."]
+        assert not hub.claim("test")
+
+
 def test_recovery_deadline_persists_and_failure_warns_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
