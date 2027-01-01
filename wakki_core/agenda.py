@@ -367,7 +367,8 @@ class Agenda(Work):
     def grounds(self, part: PartId, proof: Address) -> tuple[Address, ...] | None:
         """Exact originals a decision depends on, or None while either room is unconfirmed."""
         rows = self._db.execute(
-            """SELECT service,space,room,message FROM open_question JOIN request USING(request_id)
+            """SELECT service,space,room,coalesce(letter->>'$.original',message)
+               FROM open_question JOIN request USING(request_id)
                WHERE part_id=?""",
             (part,),
         ).fetchall()
@@ -397,7 +398,8 @@ class Agenda(Work):
         """The exact original that asked for this call."""
         [(raw,)] = TypeAdapter(list[tuple[str]]).validate_python(
             self._db.execute(
-                """SELECT json_object('service',service,'space',space,'room',room,'message',message)
+                """SELECT json_object('service',service,'space',space,'room',room,
+                   'message',coalesce(letter->>'$.original',message))
                    FROM invocation JOIN request USING(request_id) WHERE call_id=?""",
                 (call,),
             ).fetchall()
@@ -421,11 +423,13 @@ class Agenda(Work):
         """Bind exactly one question to a later authenticated owner letter by explicit ID."""
         with self._write() as db:
             rows = db.execute(
-                """SELECT q.posted,e.request_id,r.message FROM open_question q
+                """SELECT q.posted,e.request_id,coalesce(r.letter->>'$.original',r.message)
+                   FROM open_question q
                    JOIN runnable r ON q.request_id=r.request_id
                    JOIN runnable e ON (e.service,e.space)=(r.service,r.space)
                    WHERE q.part_id=? AND (e.service,e.space,e.room,e.message)=(?,?,?,?)
                    AND (e.letter->>'$.author')=(r.letter->>'$.author')
+                   AND e.letter->>'$.original' IS NULL
                    AND (?='lead' OR (q.work_id=? AND e.session_id=r.session_id
                                      AND e.room=r.room))""",
                 (part, proof.service, proof.space, proof.room, proof.message, by, by),

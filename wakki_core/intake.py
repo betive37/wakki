@@ -261,6 +261,10 @@ class Intake:
         self.hub.warn_due()
         if not self._offline:
             _ = self.hub.deliver(self._sender, inspector)
+            for room, message, code, label in self.hub.unpainted():
+                _ = self.hub.effects.submit(
+                    f"choice:{code}", partial(self._paint, room, message, code, label)
+                )
         else:
             self.hub.collect(inspector)
 
@@ -407,6 +411,10 @@ class Intake:
         if letter is not None and int(item.id) > int(initial):
             self.hub.accept_owner(letter, self._parents.get(key.room), edit=True, reply=item.reply)
         return True
+
+    def _paint(self, room: str, message: str, code: str, label: str) -> None:
+        retry = self.api.show_choice(room, message, code, label)
+        self.hub.painted(code, retry=retry)
 
     def _click(self, raw: str) -> None:
         interaction = _Click.model_validate_json(raw)

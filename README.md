@@ -141,7 +141,9 @@ printf '%s\n' '{"key":"REPLACE_WITH_KEY"}' | wakki ask wakki.toml "$(uuidgen)" c
 ```
 
 The agent can also send progress updates and ask a question with up to five
-buttons. A click records your choice, not a new instruction. These two actions
+buttons. The first click continues the task in the same room and session.
+The selected button stays visible and the other options disappear. You can
+also reply directly to the question in text instead. These two actions
 require the default `work` handler. Use an OMP runner with RPC host tools
 (`set_host_tools`). The `wakki` tool is scoped to the current owner message
 and grants no shell or file access.

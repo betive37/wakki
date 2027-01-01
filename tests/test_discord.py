@@ -14,7 +14,7 @@ import pytest
 from pydantic import BaseModel
 
 from wakki_core.discord import Access
-from wakki_core.domain import Answer, PartId, Post, Upload, WorkId
+from wakki_core.domain import Answer, PartId, Post, Selection, Upload, WorkId
 from wakki_core.gateway import Dispatch, Gateway
 from wakki_core.inspection import Check, Inspector
 from wakki_core.intake import Intake
@@ -427,10 +427,31 @@ def test_archived_thread_attachments_mentions_and_button(tmp_path: Path) -> None
             "message": {"id": msg, "author": {"id": BOT}},
             "data": {"component_type": 2, "custom_id": code},
         }
+        intake.event(
+            "INTERACTION_CREATE", json.dumps({**action, "member": {"user": {"id": "777"}}})
+        )
+        assert not list(hub.clicks())
         intake.event("INTERACTION_CREATE", json.dumps(action))
         assert net.requests[-1].url.path.endswith("/callback")
         assert list(hub.clicks()) == [(job.identity.work, code, "998")]
         assert not hub.press(job.letter.source.model_copy(update={"message": msg}), code, "999")
+        intake.pump()
+        assert net.messages[THREAD][0]["content"] == "removed"
+        assert net.messages[THREAD][0]["components"] == [
+            {
+                "type": 1,
+                "components": [
+                    {"type": 2, "style": 3, "label": "go", "custom_id": code, "disabled": True}
+                ],
+            }
+        ]
+        follow = hub.claim("test")
+        assert follow
+        assert isinstance(follow.payload, Selection)
+        assert follow.payload.question == "".join(parts)
+        assert follow.payload.asked_by == job.identity.call
+        assert follow.identity.session == job.identity.session
+        assert follow.payload.content == "go"
 
 
 class _Button(BaseModel):

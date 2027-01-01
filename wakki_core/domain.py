@@ -54,6 +54,14 @@ class Occurrence(Letter):
     original: Text
 
 
+class Selection(Letter):
+    """A button interaction continues a question, not the label as a command."""
+
+    original: Text
+    question: str
+    asked_by: CallId
+
+
 class Destination(Value):
     """A channel and a history floor, not a message to reply to."""
 

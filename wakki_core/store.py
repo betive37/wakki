@@ -34,6 +34,7 @@ from .domain import (
     RefusedError,
     Report,
     RequestId,
+    Selection,
     SessionId,
     Sink,
     Upload,
@@ -43,7 +44,7 @@ from .inspection import Check, Inspector
 from .state import Scan
 from .work import Policy
 
-_VERSION: Final = 28
+_VERSION: Final = 29
 _FOLDER_VERSION: Final = 14
 _WORKSPACE_VERSION: Final = 15
 _INPUT_VERSION: Final = 16
@@ -64,8 +65,8 @@ _FILES: Final = TypeAdapter(tuple[Upload, ...])
 _EXPIRY: Final = 5
 _STRINGS: Final = TypeAdapter(list[tuple[str]])
 _JOB: Final = TypeAdapter(tuple[str, str, str, str, str, str])
-_INPUT: Final = TypeAdapter(Letter | Occurrence | Batch)
-_TASK: Final = TypeAdapter(Letter | Occurrence)
+_INPUT: Final = TypeAdapter(Letter | Occurrence | Selection | Batch)
+_TASK: Final = TypeAdapter(Letter | Occurrence | Selection)
 _POSTS: Final = TypeAdapter(list[tuple[str, str, int, str, int, str, str, str, int]])
 
 
@@ -562,6 +563,7 @@ class Store(Agenda):
             (room,),
         ).fetchall()
         for request, raw, reply in _HELD.validate_python(commands):
+            self._accept_choices()
             ref = reply
             key = Letter.model_validate_json(raw).source
             _ = self._db.execute(
@@ -571,12 +573,13 @@ class Store(Agenda):
             )
             candidates = self._db.execute(
                 """SELECT r.letter,w.folder FROM standing r JOIN work w USING(session_id)
-                   JOIN owner_input o USING(request_id)
+                   JOIN (SELECT request_id,CASE WHEN letter->>'$.asked_by' IS NULL
+                        THEN coalesce(letter->>'$.original',message) ELSE message END AS effective
+                        FROM owner_input) o USING(request_id)
                    LEFT JOIN invocation i ON i.request_id=r.request_id AND i.phase='running'
                    WHERE r.session_id=(SELECT session_id FROM request WHERE request_id=?)
                    AND r.alive AND r.checked AND r.stop_ref IS NULL
-                   AND (length(coalesce(r.letter->>'$.original',r.message)),
-                        coalesce(r.letter->>'$.original',r.message))<(length(?2),?2)
+                   AND (length(o.effective),o.effective)<(length(?2),?2)
                    AND (?3!='' OR NOT EXISTS (SELECT 1 FROM invocation live
                         WHERE live.session_id=r.session_id AND live.phase='running'
                         AND live.request_id!=r.request_id))
@@ -646,6 +649,11 @@ class Store(Agenda):
             else:
                 request = self.receive(letter, parent=parent, unassigned=True)
             ref = reply if _stop_command(letter) else None
+            if ref is None and reply.isdecimal():
+                _ = db.execute(
+                    "UPDATE request SET answer_to=? WHERE request_id=? AND answer_to IS NULL",
+                    (reply, request),
+                )
             changed = db.execute(
                 """UPDATE request SET stop_ref=? WHERE request_id=? AND finished=0
                    AND letter=? AND stop_ref IS NOT ?""",
@@ -817,9 +825,40 @@ class Store(Agenda):
         )
         return Job(identity, _INPUT.validate_json(raw))
 
+    def _accept_choices(self) -> None:
+        rows = self._db.execute(
+            """SELECT q.part_id,r.letter,b.interaction,b.label,i.call_id,
+               (SELECT group_concat(body,'') FROM (
+                    SELECT body FROM part WHERE batch_id=p.batch_id ORDER BY position))
+               FROM question q JOIN button b ON b.code=q.choice JOIN part p ON p.part_id=q.part_id
+               JOIN publication u ON u.batch_id=p.batch_id LEFT JOIN progress g USING(report_id)
+               JOIN invocation i ON i.call_id=coalesce(u.call_id,g.call_id)
+               JOIN standing r ON r.request_id=i.request_id
+               WHERE q.follow_up IS NULL AND b.follow AND b.clicked_on=p.posted AND r.alive"""
+        ).fetchall()
+        for part, raw, click, label, call, body in TypeAdapter(
+            list[tuple[str, str, str, str, str, str]]
+        ).validate_python(rows):
+            parent = _TASK.validate_json(raw)
+            follow = self.receive(
+                Selection(
+                    source=parent.source.model_copy(update={"message": click}),
+                    conversation=parent.conversation,
+                    author=parent.author,
+                    original=parent.original
+                    if isinstance(parent, (Selection, Occurrence))
+                    else parent.source.message,
+                    question=body,
+                    content=label,
+                    asked_by=CallId(call),
+                )
+            )
+            _ = self._db.execute("UPDATE question SET follow_up=? WHERE part_id=?", (follow, part))
+
     def claim(self, model: str | None = None, *, target: RequestId | None = None) -> Job | None:
         """Pick a queued request only if its directly bound session is idle."""
         with self._write() as db:
+            self._accept_choices()
             notices.forward_blocked(db)
             selected = self._select(model, target)
             if selected is None:
@@ -1051,7 +1090,7 @@ class Store(Agenda):
         ).fetchall()
         item = _INPUT.validate_json(raw)
         source = item.source
-        if isinstance(item, Occurrence):
+        if isinstance(item, (Occurrence, Selection)):
             source = item.source.model_copy(update={"message": item.original})
         return Post(
             source=source,

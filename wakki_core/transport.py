@@ -191,6 +191,19 @@ class Channels:
                 return
             # Something may have arrived above the first page during the interruption.
 
+    def show_choice(self, room: str, message: str, code: str, label: str) -> bool:
+        """Replace all options with the disabled selection. Return whether to retry."""
+        button = {"type": 2, "style": 3, "label": label, "custom_id": code, "disabled": True}
+        try:
+            result = self.request(
+                "PATCH",
+                f"channels/{room}/messages/{message}",
+                json={"components": [{"type": 1, "components": [button]}]},
+            )
+        except httpx2.TransportError:
+            return True
+        return not result.is_success and result.status_code != HTTPStatus.NOT_FOUND
+
     def acknowledge(self, event: str, reply_key: str) -> None:
         """Acknowledge a button only after its durable decision transaction."""
         try:

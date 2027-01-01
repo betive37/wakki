@@ -27,6 +27,7 @@ from wakki_core.domain import (
     Receipt,
     RefusedError,
     Report,
+    Selection,
     WorkId,
     options,
 )
@@ -118,6 +119,62 @@ def test_owner_evidence_and_actor_matrix(tmp_path: Path) -> None:
             assert hub.resolve(q.part, evidence.source, by=by) == expected
             assert not hub.resolve(q.part, evidence.source, by=by)
             assert bool(list(hub.decisions())) != expected
+
+
+def test_first_answer_continues_once(tmp_path: Path) -> None:
+    for n, (first, running, reverse) in enumerate(
+        product(("click", "reply", "stop"), (False, True), (False, True))
+    ):
+        path = tmp_path / str(n)
+        sink = RoomPeer()
+        source = original(DUE - 20)
+        labels = ("멈춰", "no")
+        with ledger(path) as hub:
+            _ = hub.receive(source)
+            job = hub.claim("single")
+            assert job
+            if running:
+                event = Progress(call=job.identity.call, event="ask", content="?", buttons=labels)
+                _ = hub.progress(event, handler="work")
+            else:
+                assert hub.answer(Answer(identity=job.identity, parts=("?",), buttons=labels))
+            assert hub.deliver(sink) == 1
+            [receipt] = sink.sent
+            target = source.source.model_copy(update={"message": receipt.message})
+            choices = options(receipt.post.part, labels)
+            code, label = choices[int(reverse)]
+            if first == "reply":
+                hub.accept_owner(original(DUE - 4), None, reply=target.message)
+            if first == "stop":
+                hub.stop(source.source)
+            assert hub.press(target, code, "998") == (first == "click")
+            assert not hub.press(target, choices[int(not reverse)][0], "999")
+            if running:
+                assert not hub.claim("single")
+                if first != "stop":
+                    assert hub.answer(Answer(identity=job.identity, parts=("done",)))
+        with ledger(path) as hub:
+            assert not hub.press(target, code, "998")
+            follow = hub.claim("single")
+            if first == "stop":
+                assert not follow
+                continue
+            assert follow
+            assert follow.identity.session == job.identity.session
+            if first == "click":
+                assert isinstance(follow.payload, Selection)
+                assert (follow.payload.content, follow.payload.question) == (label, "?")
+                assert follow.payload.asked_by == job.identity.call
+            else:
+                assert follow.payload == original(DUE - 4)
+            assert hub.answer(Answer(identity=follow.identity, parts=("continued",)))
+            assert not hub.claim("single")
+            while hub.deliver(sink):
+                pass
+            assert [r.post.body for r in sink.sent].count("continued") == 1
+            assert sink.sent[-1].post.source == follow.letter.source.model_copy(
+                update={"message": source.source.message if first == "click" else number(DUE - 4)}
+            )
 
 
 def test_two_decisions_one_owner_letter_and_click_races(tmp_path: Path) -> None:
@@ -446,6 +503,60 @@ def _old_job(db: sqlite3.Connection, old: Store) -> Job:
     job = old.job(CallId("old"))
     assert job
     return job
+
+
+@pytest.mark.parametrize("clicked", [False, True])
+def test_v28_open_question_only(tmp_path: Path, *, clicked: bool) -> None:
+    path = tmp_path / "ledger"
+    sink = RoomPeer(DUE + 1)
+    with closing(sqlite3.connect(path)) as db, db:
+        _schema(db, tmp_path, 28)
+        old = Store(db)
+        job = _old_job(db, old)
+        assert old.answer(Answer(identity=job.identity, parts=("?",), buttons=("go",)))
+        assert old.deliver(sink) == 1
+        [sent] = sink.sent
+        [(code, _label)] = options(sent.post.part, sent.post.buttons)
+        target = job.letter.source.model_copy(update={"message": sent.message})
+        if clicked:
+            _ = db.execute(
+                "UPDATE button SET interaction='42',clicked_on=? WHERE code=?", (sent.message, code)
+            )
+    with ledger(path) as hub:
+        assert not hub.claim("single")
+        assert hub.press(target, code, "43") != clicked
+        assert bool(hub.claim("single")) != clicked
+    [backup] = tmp_path.glob("ledger.*.v28")
+    with closing(sqlite3.connect(backup)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (28,)
+
+
+def test_routine_question_rechecks_the_original(tmp_path: Path) -> None:
+    owner = original(DUE - 20)
+    sink = RoomPeer()
+    room = Room("discord", "111", "222")
+    with ledger(tmp_path / "ledger") as hub:
+        job = submit(hub, sink, owner)
+        _ = register_routine(hub, job, stamp("2027-01-01T00:00Z"))
+        run = hub.claim("single")
+        assert run
+        assert hub.answer(Answer(identity=run.identity, parts=("?",), buttons=("go",)))
+        assert hub.deliver(sink) == 1
+        sent = sink.sent[-1]
+        [(code, _label)] = options(sent.post.part, sent.post.buttons)
+        target = owner.source.model_copy(update={"message": sent.message})
+        scan = hub.begin(room, "0")
+        assert hub.press(target, code, "998")
+        assert not hub.claim("single")
+        assert list(hub.unfinished(room)) == [owner]
+        hub.finish(scan, sent.message)
+        follow = hub.claim("single")
+        assert follow
+        assert isinstance(follow.payload, Selection)
+        assert follow.payload.asked_by == run.identity.call
+        assert hub.origin(follow.identity.call) == owner.source
+        hub.stop(owner.source)
+        assert hub.stopped(follow.identity.call)
 
 
 def test_v27_repeat_still_posts_without_starting_work(tmp_path: Path) -> None:

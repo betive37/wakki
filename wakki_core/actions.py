@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Annotated, Final, Literal
 from pydantic import Field, JsonValue
 
 from .agenda import Alarm, Routine
-from .domain import Assignment, Choices, Letter, Occurrence, Text, Value
+from .domain import Assignment, Choices, Letter, Occurrence, Selection, Text, Value
 from .reporting import Handler, Progress
 
 if TYPE_CHECKING:
@@ -38,7 +38,7 @@ class Action(Value):
         if (
             not job
             or not isinstance(job.payload, Letter)
-            or isinstance(job.payload, Occurrence)
+            or isinstance(job.payload, (Occurrence, Selection))
             or (self.action == "routine") != bool(self.routine)
             or not self.basis.strip()
             or self.basis not in job.payload.content

@@ -143,7 +143,10 @@ class Network:
             )
             if item is None:
                 return httpx2.Response(404)
-            edited = self._stored(_PAYLOAD.validate_json(request.content), files=False)
+            payload = _PAYLOAD.validate_json(request.content)
+            edited = (
+                payload if payload.keys() == {"components"} else self._stored(payload, files=False)
+            )
             if edited is None:
                 return httpx2.Response(400, json={"code": 50006, "message": "invalid"})
             item.update(edited)

@@ -255,9 +255,13 @@ class State:
                    UNION SELECT request_id FROM request INDEXED BY unfinished WHERE finished=0
                    UNION SELECT request_id FROM pending_batch
                        JOIN publication USING(batch_id) JOIN sendable USING(batch_id)
+                   UNION SELECT request_id FROM question JOIN part USING(part_id)
+                       JOIN route USING(batch_id) WHERE reply IS NULL AND follow_up IS NULL
+                       AND EXISTS (SELECT 1 FROM button b WHERE b.part_id=question.part_id)
                ), originals AS (
-                   SELECT coalesce(t.request_id,d.request_id) AS request_id
-                   FROM due d LEFT JOIN tick t ON t.tick_id=d.request_id
+                   SELECT o.request_id FROM due d JOIN request s USING(request_id)
+                   JOIN request o ON o.session_id=s.session_id
+                        AND o.message=coalesce(s.letter->>'$.original',s.message)
                    UNION SELECT request_id FROM alarm WHERE NOT cancelled
                        AND spec->>'$.kind'='routine'
                )
@@ -380,7 +384,8 @@ class State:
             _ = db.execute(
                 """INSERT INTO proof SELECT part_id,? FROM part JOIN route USING(batch_id)
                    JOIN request USING(request_id) WHERE issued=1 AND substr(part_id,1,24)=?
-                   AND (service,space,room)=(?,?,?) AND message IS ? ON CONFLICT DO NOTHING""",
+                   AND (service,space,room)=(?,?,?)
+                   AND coalesce(letter->>'$.original',message) IS ? ON CONFLICT DO NOTHING""",
                 (message, nonce, *room.keys, parent),
             )
 
@@ -399,13 +404,16 @@ class State:
         """Stage one click. A decision cannot be read until its post is confirmed."""
         with self._write() as db:
             update = db.execute(
-                """UPDATE button SET interaction=?,clicked_on=? WHERE code=? AND interaction IS NULL
+                """UPDATE button SET interaction=?,clicked_on=?,follow=1
+                   WHERE code=? AND interaction IS NULL
                    AND NOT EXISTS (SELECT 1 FROM button WHERE interaction=?)
                    AND NOT EXISTS (SELECT 1 FROM button b WHERE b.part_id=button.part_id
                      AND b.clicked_on=?)
                    AND part_id IN (SELECT part_id FROM question JOIN part USING(part_id)
                    JOIN route USING(batch_id)
-                   JOIN request USING(request_id) WHERE (service,space,room)=(?,?,?)
+                   JOIN standing r USING(request_id) WHERE alive AND (service,space,room)=(?,?,?)
+                   AND NOT EXISTS (SELECT 1 FROM request e WHERE e.session_id=r.session_id
+                       AND e.answer_to=? AND e.letter->>'$.author'=r.letter->>'$.author')
                    AND choice IS NULL AND reply IS NULL
                    AND issued=1 AND (posted IS NULL OR posted=?))""",
                 (
@@ -418,9 +426,28 @@ class State:
                     source.space,
                     source.room,
                     source.message,
+                    source.message,
                 ),
             )
             return bool(update.rowcount)
+
+    def unpainted(self) -> Iterator[tuple[str, str, str, str]]:
+        """Only confirmed clicks need a component edit. Never store the callback token."""
+        rows = self._db.execute(
+            """SELECT room,posted,code,label FROM question q JOIN button b ON b.code=q.choice
+               JOIN part p ON p.part_id=q.part_id JOIN route USING(batch_id)
+               JOIN request USING(request_id) WHERE paint_due<=? AND posted=clicked_on""",
+            (time(),),
+        ).fetchall()
+        yield from TypeAdapter(list[tuple[str, str, str, str]]).validate_python(rows)
+
+    def painted(self, code: str, *, retry: bool) -> None:
+        """Retry an idempotent display edit, not the selected task."""
+        with self._write() as db:
+            _ = db.execute(
+                "UPDATE question SET paint_due=? WHERE choice=?",
+                (time() + 30 if retry else None, code),
+            )
 
     def clicks(self) -> Iterator[tuple[str, str, str]]:
         """Confirmed work, decision code and interaction number; no room-based guessing."""

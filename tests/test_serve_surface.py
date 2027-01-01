@@ -475,8 +475,19 @@ class Harness:
             await asyncio.sleep(0.1)
         assert await self.ask("decisions") == []
         self.proof[8] += "; closed after transfer, open=0"
+        view = await self.until(
+            lambda v: any(c[4] == "998" and p[2] == c[5] and p[3] for c in v.calls for p in v.parts)
+        )
         request, work, _ = view.identity(LONG)
-        [published] = [
+        [follow] = [c for c in view.calls if c[4] == "998" and c[6] == "answered"]
+        [original] = [c for c in view.calls if c[4] == LONG and c[6] == "answered"]
+        assert follow[0] != request
+        assert follow[1:4] == original[1:4]
+        [(part, published)] = [(p[1], p[3]) for p in view.parts if p[2] == original[5]]
+        [continued] = [p[3] for p in view.parts if p[2] == follow[5]]
+        assert published
+        assert continued != published
+        replies = [
             p["id"]
             for p in self.peer.net.messages[ROOT]
             if p.get("content") == "private-test-result"
@@ -485,7 +496,8 @@ class Harness:
             ]
             == LONG
         ]
-        [part] = [p[1] for p in view.parts if p[0] == request and p[3] == published]
+        assert len(replies) == 2
+        assert set(replies) == {published, continued}
         address = {"service": "discord", "space": GUILD, "room": ROOT}
         assert (
             await self.ask("fulfill", key="cross", proof={**address, "message": published}) is True
