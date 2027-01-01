@@ -205,7 +205,7 @@ def verify_calls(gate: Trial, job: Job, stage: str, route: str) -> int:
     return len(calls)
 
 
-def verify_state(gate: Trial, job: Job, route: str) -> tuple[Card, int]:
+def verify_state(gate: Trial, job: Job, route: str, turn: int) -> tuple[Card, int]:
     _, path, phase = gate.current()
     assert phase == "open"
     [card] = TypeAdapter(list[Card]).validate_json(snapshot(path))
@@ -213,25 +213,34 @@ def verify_state(gate: Trial, job: Job, route: str) -> tuple[Card, int]:
     assert card.agent != "working"
     assert (card.held_by == "runner") == (route == "H")
     posts = list(gate.receiver.history())
-    assert len(posts) == int(route != "H")
-    if posts:
-        assert posts[0].post.source == job.letter.source
-    else:
-        assert gate.private_events()
+    # Recovery records an uncertain run after the pump. The next pass fires its alert.
+    assert len(posts) == int(route != "H" or turn > 0)
+    for receipt in posts:
+        assert receipt.post.source == job.letter.source
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT request_id,session_id FROM request").fetchall() == [
             (job.identity.request, job.identity.session)
         ]
         assert db.execute("SELECT posted FROM part").fetchall() == [(p.message,) for p in posts]
+        [answers] = TypeAdapter(tuple[int]).validate_python(
+            db.execute("SELECT count(call_id) FROM publication").fetchone()
+        )
+        assert answers == int(route != "H")
         assert db.execute("SELECT count(*) FROM pending").fetchone() == (0,)
         assert db.execute("SELECT count(*) FROM invocation WHERE phase='running'").fetchone() == (
             int(route == "H"),
         )
         if route == "H":
+            assert gate.private_events()
+            assert db.execute("SELECT count(*) FROM alarm WHERE cause IS NOT NULL").fetchone() == (
+                1,
+            )
+            if turn:
+                assert posts[0].post.body == "I couldn't verify that this task is running normally."
             assert db.execute("SELECT call_id FROM runner_alert").fetchall() == [
                 (job.identity.call,)
             ]
-    return card, len(posts)
+    return card, answers
 
 
 async def restart(root: Path, stage: str, mode: Mode) -> None:
@@ -242,16 +251,16 @@ async def restart(root: Path, stage: str, mode: Mode) -> None:
     side = "green" if mode == "transfer" else "blue"
     route = _EXPECT[stage][_MODES.index(mode)]
     observations: set[tuple[int, str, int, int, int]] = set()
-    for _ in range(2):
+    for turn in range(3 if route == "H" else 2):
         with trial(root, batch.access) as gate:
             assert await gate.operate(side, POLICY, EXE, transfer=False) == side
             calls = verify_calls(gate, job, stage, route)
-            card, posts = verify_state(gate, job, route)
+            card, posts = verify_state(gate, job, route, turn)
             observations.add(
                 (int(card.live), card.agent, int(card.held_by is not None), calls, posts)
             )
     [(live, agent, held, calls, posts)] = observations
-    counts = f"live={live} agent={agent} held={held} calls={calls} posts={posts}"
+    counts = f"live={live} agent={agent} held={held} calls={calls} answers={posts}"
     _ = sys.stdout.write(f"boundary={stage} mode={mode} route={route} {counts}\n")
 
 

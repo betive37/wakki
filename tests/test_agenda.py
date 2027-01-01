@@ -3,6 +3,7 @@
 import sqlite3
 from contextlib import ExitStack, closing
 from dataclasses import replace
+from datetime import datetime
 from itertools import product
 from pathlib import Path
 from time import time
@@ -12,7 +13,7 @@ import pytest
 from pydantic import TypeAdapter
 from typing_extensions import override
 
-from wakki_core.agenda import Alarm
+from wakki_core.agenda import Alarm, Routine
 from wakki_core.board import Card, snapshot
 from wakki_core.domain import (
     Address,
@@ -21,6 +22,7 @@ from wakki_core.domain import (
     DeferredError,
     Job,
     Letter,
+    Occurrence,
     Post,
     Receipt,
     RefusedError,
@@ -224,6 +226,91 @@ def test_reminders_repeat_cancel_and_private_inbox(tmp_path: Path) -> None:
         assert hub.fire(DUE + 180) == 0
 
 
+def stamp(value: str) -> int:
+    return int(datetime.fromisoformat(value).timestamp())
+
+
+def test_wall_clock_slots() -> None:
+    fold = Routine(clock="01:30", zone="America/New_York", weekdays=(7,))
+    assert fold.slot(stamp("2026-11-01T06:30Z"), future=False) == stamp("2026-11-01T05:30Z")
+    assert fold.slot(stamp("2026-11-01T05:30Z"), future=True) == stamp("2026-11-08T06:30Z")
+    gap = Routine(clock="02:30", zone="America/New_York", weekdays=(7,))
+    assert gap.slot(stamp("2026-03-01T07:30Z"), future=True) == stamp("2026-03-15T06:30Z")
+    assert gap.slot(stamp("2026-03-08T07:30Z"), future=False) == stamp("2026-03-01T07:30Z")
+    with pytest.raises(ValueError, match="Not/AZone"):
+        _ = Routine(clock="09:00", zone="Not/AZone").slot(DUE, future=True)
+
+
+def register_routine(hub: Store, job: Job, first: int) -> Alarm:
+    item = Alarm(
+        key="repeat",
+        kind="routine",
+        request=job.identity.request,
+        note=job.letter.content,
+        due=first,
+        routine=Routine(clock="09:00", zone="Asia/Seoul", weekdays=(1, 2, 3, 4, 5)),
+        destination="room",
+    )
+    with pytest.raises(ValueError, match="repeat"):
+        _ = hub.schedule(item.model_copy(update={"note": "not authorized"}))
+    assert hub.schedule(item)
+    assert not hub.schedule(item)
+    assert hub.fire(first - 1) == 0
+    assert hub.fire(first) == 1
+    assert hub.fire(first) == 0
+    return item
+
+
+def test_routine_matrix(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    first = stamp("2027-01-01T00:00Z")
+    owner = original(first - 100).model_copy(update={"attachments": ("a",)})
+    room = Room("discord", "111", "222")
+    sink = RoomPeer()
+    cases = list(product((False, True), repeat=3))
+    for n, (cancel, stop, delete) in enumerate(cases + cases[::-1]):
+        ledger_path = path.with_suffix(f".{n}")
+        with ledger(ledger_path) as hub:
+            job = submit(hub, sink, owner)
+            item = register_routine(hub, job, first)
+            assert hub.deliver(sink) == 0
+        with ledger(ledger_path) as hub:
+            assert list(hub.unfinished(room)) == [owner]
+            current = hub.claim("single")
+            assert current
+            assert current.identity != job.identity
+            assert isinstance(current.payload, Occurrence)
+            assert current.payload.original == owner.source.message
+            assert not current.payload.attachments
+            assert current.payload.content == owner.content
+            missed = stamp("2027-01-06T00:00Z")
+            assert not hub.fire(missed)
+            if cancel:
+                assert hub.cancel(item.key)
+            if stop:
+                hub.accept_owner(original(first + 1).model_copy(update={"content": "멈춰"}), None)
+                assert hub.fire(first) == 1
+                assert hub.deliver(sink) == 1
+                assert "멈춤을 요청" in sink.sent[-1].post.body
+            if delete:
+                hub.stop(owner.source)
+            if stop or delete:
+                assert hub.stopped(current.identity.call)
+            else:
+                assert hub.answer(Answer(identity=current.identity, parts=("이번 결과",)))
+                assert hub.deliver(sink) == 1
+                assert sink.sent[-1].post.source == owner.source
+            assert hub.fire(missed) == int(not (delete or cancel))
+            assert hub.fire(first) == hub.fire(missed) == 0
+            following = hub.claim("single")
+            assert bool(following) == (not delete and not cancel)
+            if following:
+                assert following.identity.request != current.identity.request
+                assert hub.answer(Answer(identity=following.identity, parts=("밀린 결과",)))
+                assert hub.fire(missed) == 0
+                assert hub.claim("single") is None
+
+
 def test_status_is_read_only_and_private(tmp_path: Path) -> None:
     path = tmp_path / "ledger"
     assert snapshot(path) == b"[]"
@@ -359,6 +446,30 @@ def _old_job(db: sqlite3.Connection, old: Store) -> Job:
     job = old.job(CallId("old"))
     assert job
     return job
+
+
+def test_v27_repeat_still_posts_without_starting_work(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    with closing(sqlite3.connect(path)) as db, db:
+        _schema(db, tmp_path, 27)
+        old = Store(db)
+        job = _old_job(db, old)
+        assert old.answer(Answer(identity=job.identity, parts=("ok",)))
+        alarm = schedule(job).model_copy(update={"kind": "timer", "period": 60})
+        _ = db.execute(
+            "INSERT INTO alarm(alarm_id,request_id,spec) VALUES (?,?,?)",
+            (alarm.key, alarm.request, alarm.model_dump_json(exclude={"routine"})),
+        )
+    sink = RoomPeer()
+    with ledger(path) as hub:
+        assert hub.fire(DUE) == 1
+        assert hub.deliver(sink) == hub.deliver(sink) == 1
+        assert hub.fire(DUE + 120) == hub.deliver(sink) == 1
+        assert [r.post.body for r in sink.sent] == ["ok", "기한", "기한"]
+        assert hub.claim("single") is None
+    [backup] = tmp_path.glob("ledger.*.v27")
+    with closing(sqlite3.connect(backup)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (27,)
 
 
 def test_v25_pending_reply_and_reminder(tmp_path: Path) -> None:

@@ -255,8 +255,13 @@ class State:
                    UNION SELECT request_id FROM request INDEXED BY unfinished WHERE finished=0
                    UNION SELECT request_id FROM pending_batch
                        JOIN publication USING(batch_id) JOIN sendable USING(batch_id)
+               ), originals AS (
+                   SELECT coalesce(t.request_id,d.request_id) AS request_id
+                   FROM due d LEFT JOIN tick t ON t.tick_id=d.request_id
+                   UNION SELECT request_id FROM alarm WHERE NOT cancelled
+                       AND spec->>'$.kind'='routine'
                )
-               SELECT letter FROM due CROSS JOIN owner_input r USING(request_id)
+               SELECT letter FROM originals CROSS JOIN owner_input r USING(request_id)
                WHERE (service,space,room)=(?,?,?)
                AND NOT EXISTS (SELECT 1 FROM stopped s WHERE
                (s.service,s.space,s.room,s.message)=(r.service,r.space,r.room,r.message))

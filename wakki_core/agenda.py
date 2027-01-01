@@ -1,8 +1,10 @@
 """Registered obligations and explicit decisions. No action is inferred from prose."""
 
 from collections.abc import Iterator
+from datetime import datetime, time, timedelta
 from typing import Annotated, Final, Literal, Self
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, TypeAdapter, model_validator
 from typing_extensions import override
@@ -16,21 +18,60 @@ from .work import Result, Work
 _WARN_AFTER: Final = 30
 
 
+class Routine(Value):
+    """A local wall clock, optional IANA zone and ISO weekdays."""
+
+    clock: Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]
+    zone: Text | None = None
+    weekdays: Annotated[tuple[Annotated[int, Field(ge=1, le=7)], ...], Field(min_length=1)] = (
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+    )
+
+    def slot(self, now: int, *, future: bool) -> int:
+        """Skip nonexistent times and take only the first occurrence of a folded clock."""
+        try:
+            zone = ZoneInfo(self.zone) if self.zone else None
+        except (ZoneInfoNotFoundError, OSError) as exc:
+            raise ValueError(self.zone) from exc
+        day = datetime.fromtimestamp(now, zone).date()
+        clock = time.fromisoformat(self.clock)
+        # A skipped weekly slot can move the next matching day into the second week.
+        for offset in range(15):
+            date = day + timedelta(days=offset if future else -offset)
+            if date.isoweekday() in self.weekdays:
+                local = datetime.combine(date, clock, zone)
+                stamp = int(local.timestamp())
+                if (stamp > now) == future and datetime.fromtimestamp(stamp, zone) == local:
+                    return stamp
+        raise ValueError(self.clock)
+
+
 class Alarm(Value):
     """An explicit target and Unix deadline. Promises have a single due date."""
 
     key: Text
     request: RequestId
-    kind: Literal["timer", "promise"]
+    kind: Literal["timer", "promise", "routine"]
     destination: Literal["lead", "room"]
     note: Text
     due: Annotated[int, Field(ge=0)]
     period: Annotated[int, Field(gt=0)] | None = None
+    routine: Routine | None = None
 
     @model_validator(mode="after")
     def once(self) -> Self:
         """Recurring reminders are timers, not a series of inferred promises."""
-        if self.kind == "promise" and self.period is not None:
+        if (
+            (self.kind == "routine") != bool(self.routine)
+            or (self.kind != "timer" and self.period is not None)
+            or (self.routine and self.destination != "room")
+        ):
             raise ValueError(self.key)
         return self
 
@@ -123,6 +164,15 @@ class Agenda(Work):
     def _register_alarm(self, item: Alarm) -> bool:
         if not fragments(item.note):
             raise ValueError(item.key)
+        if item.routine:
+            _ = item.routine.slot(item.due, future=False)
+            if not self._db.execute(
+                """SELECT 1 FROM wake_origin r LEFT JOIN folder_input f USING(request_id)
+                   WHERE request_id=? AND alive
+                   AND instr(coalesce(f.body,r.letter)->>'$.content',?)""",
+                (item.request, item.note),
+            ).fetchone():
+                raise ValueError(item.key)
         return bool(
             self._db.execute(
                 """INSERT INTO alarm(alarm_id,request_id,spec) VALUES (?,?,?)
@@ -226,20 +276,44 @@ class Agenda(Work):
                     JOIN pending_batch p ON p.batch_id=pending.tick_id
                     WHERE pending.alarm_id=a.alarm_id)
                 GROUP BY a.alarm_id)
-                   SELECT spec,cycle,work_id FROM upcoming JOIN request USING(request_id)
-                   JOIN work USING(session_id) WHERE cycle>last
+                   SELECT spec,cycle,work_id,last FROM upcoming JOIN request USING(request_id)
+                   JOIN work USING(session_id) WHERE (cycle>last OR spec->>'$.kind'='routine')
                    AND (spec->>'$.destination'='lead'
                         OR request_id IN (SELECT request_id FROM runnable))""",
                 (now, now),
             ).fetchall()
-            for raw, cycle, work in TypeAdapter(list[tuple[str, int, str]]).validate_python(rows):
+            fired = 0
+            for raw, index, work, last in TypeAdapter(
+                list[tuple[str, int, str, int]]
+            ).validate_python(rows):
                 item = Alarm.model_validate_json(raw)
+                cycle = index
+                if item.routine:
+                    cycle = item.routine.slot(now, future=False)
+                    if cycle < item.due or cycle <= last:
+                        continue
+                    if db.execute(
+                        """SELECT 1 FROM tick t JOIN standing s ON s.request_id=t.tick_id
+                           WHERE t.alarm_id=? AND s.alive AND NOT s.finished""",
+                        (item.key,),
+                    ).fetchone():
+                        continue
                 tick = uuid4().hex
                 _ = db.execute(
                     "INSERT INTO tick VALUES (?,?,?,?,?)",
                     (tick, item.key, item.request, item.destination, cycle),
                 )
-                if item.destination == "lead":
+                fired += 1
+                if item.routine:
+                    _ = db.execute(
+                        """INSERT INTO request(request_id,session_id,letter)
+                           SELECT ?,session_id,json_set(json_remove(letter,
+                             '$.context','$.attachments'),'$.source.message','tick:'||?,
+                             '$.content',?,'$.original',message)
+                           FROM request WHERE request_id=?""",
+                        (tick, tick, item.note, item.request),
+                    )
+                elif item.destination == "lead":
                     self._record(
                         db,
                         Report(
@@ -260,7 +334,7 @@ class Agenda(Work):
                             for n, text in enumerate(fragments(item.note))
                         ),
                     )
-            return len(rows)
+            return fired
 
     def question(self, part: PartId) -> bool:
         """Text questions are opt-in. Button questions are registered with the answer."""

@@ -48,6 +48,12 @@ class Letter(Value):
     attachments: tuple[Text, ...] = ()
 
 
+class Occurrence(Letter):
+    """The tick owns the internal stop key, not the original Discord address."""
+
+    original: Text
+
+
 class Destination(Value):
     """A channel and a history floor, not a message to reply to."""
 

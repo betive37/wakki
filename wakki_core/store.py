@@ -26,6 +26,7 @@ from .domain import (
     DeferredError,
     Job,
     Letter,
+    Occurrence,
     PartId,
     Post,
     ReadDeferredError,
@@ -42,7 +43,7 @@ from .inspection import Check, Inspector
 from .state import Scan
 from .work import Policy
 
-_VERSION: Final = 27
+_VERSION: Final = 28
 _FOLDER_VERSION: Final = 14
 _WORKSPACE_VERSION: Final = 15
 _INPUT_VERSION: Final = 16
@@ -63,7 +64,8 @@ _FILES: Final = TypeAdapter(tuple[Upload, ...])
 _EXPIRY: Final = 5
 _STRINGS: Final = TypeAdapter(list[tuple[str]])
 _JOB: Final = TypeAdapter(tuple[str, str, str, str, str, str])
-_INPUT: Final = TypeAdapter(Letter | Batch)
+_INPUT: Final = TypeAdapter(Letter | Occurrence | Batch)
+_TASK: Final = TypeAdapter(Letter | Occurrence)
 _POSTS: Final = TypeAdapter(list[tuple[str, str, int, str, int, str, str, str, int]])
 
 
@@ -568,14 +570,17 @@ class Store(Agenda):
                 (request,),
             )
             candidates = self._db.execute(
-                """SELECT r.letter,w.folder FROM wake_origin r JOIN work w USING(session_id)
+                """SELECT r.letter,w.folder FROM standing r JOIN work w USING(session_id)
+                   JOIN owner_input o USING(request_id)
                    LEFT JOIN invocation i ON i.request_id=r.request_id AND i.phase='running'
                    WHERE r.session_id=(SELECT session_id FROM request WHERE request_id=?)
-                   AND r.alive AND r.checked AND (length(r.message),r.message)<(length(?2),?2)
+                   AND r.alive AND r.checked AND r.stop_ref IS NULL
+                   AND (length(coalesce(r.letter->>'$.original',r.message)),
+                        coalesce(r.letter->>'$.original',r.message))<(length(?2),?2)
                    AND (?3!='' OR NOT EXISTS (SELECT 1 FROM invocation live
                         WHERE live.session_id=r.session_id AND live.phase='running'
                         AND live.request_id!=r.request_id))
-                   AND (?3='' OR r.message=?3 OR EXISTS (
+                   AND (?3='' OR coalesce(r.letter->>'$.original',r.message)=?3 OR EXISTS (
                      SELECT 1 FROM publication p JOIN part USING(batch_id)
                      WHERE p.request_id=r.request_id AND posted=?3))
                    AND (NOT r.finished OR EXISTS (
@@ -587,7 +592,7 @@ class Store(Agenda):
             note = "멈출 일이 없습니다."
             targets = TypeAdapter(list[tuple[str, str | None]]).validate_python(candidates)
             for source, folder in targets:
-                letter = Letter.model_validate_json(source)
+                letter = _TASK.validate_json(source)
                 if folder is None:
                     choice, body = _directive(letter)
                     if choice is not None and _body(body) is None:
@@ -1044,8 +1049,12 @@ class Store(Agenda):
         codes = self._db.execute(
             "SELECT label FROM button WHERE part_id=? ORDER BY rowid", (part,)
         ).fetchall()
+        item = _INPUT.validate_json(raw)
+        source = item.source
+        if isinstance(item, Occurrence):
+            source = item.source.model_copy(update={"message": item.original})
         return Post(
-            source=_INPUT.validate_json(raw).source,
+            source=source,
             part=PartId(part),
             position=pos,
             body=body,

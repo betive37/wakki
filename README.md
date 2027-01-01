@@ -128,6 +128,18 @@ server's local time unless you specify a time zone. A timer posts in the
 original room. A promise posts a deadline warning unless you record proof of
 fulfillment with `fulfill` or cancel it. A reply alone is not proof.
 
+Ask “Every weekday at 9 AM in Seoul, summarize the open questions in this
+thread.” Each occurrence runs the task again and replies in the same room.
+It uses the task text from your message, not its attachments or quoted data.
+If wakki was offline or the last run was still busy, only the latest missed
+occurrence runs. A missing daylight-saving time is skipped; a repeated one
+runs once. `stop` stops the current run, not the schedule. To stop future
+runs, delete the original request or use the key returned at registration:
+
+```sh
+printf '%s\n' '{"key":"REPLACE_WITH_KEY"}' | wakki ask wakki.toml "$(uuidgen)" cancel
+```
+
 The agent can also send progress updates and ask a question with up to five
 buttons. A click records your choice, not a new instruction. These two actions
 require the default `work` handler. Use an OMP runner with RPC host tools
