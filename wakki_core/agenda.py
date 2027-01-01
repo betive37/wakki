@@ -5,12 +5,13 @@ from typing import Annotated, Final, Literal, Self
 from uuid import uuid4
 
 from pydantic import Field, TypeAdapter, model_validator
+from typing_extensions import override
 
 from .discord import EPOCH_MS
 from .domain import Address, CallId, PartId, Report, RequestId, Text, Value, WorkId
 from .remote import Ticket
 from .transport import fragments
-from .work import Work
+from .work import Result, Work
 
 _WARN_AFTER: Final = 30
 
@@ -47,6 +48,43 @@ class Decision(Value):
 class Agenda(Work):
     """Write deadline, occurrence and publication facts in a single transaction."""
 
+    def _alert(self, request: str, cause: str, note: str) -> None:
+        item = Alarm(
+            key=uuid4().hex,
+            request=RequestId(request),
+            kind="timer",
+            destination="room",
+            due=0,
+            note=note,
+        )
+        _ = self._db.execute(
+            """INSERT INTO alarm(alarm_id,request_id,spec,cause)
+               SELECT ?,request_id,?,? FROM owner_input WHERE request_id=?
+               ON CONFLICT DO NOTHING""",
+            (item.key, item.model_dump_json(), cause, request),
+        )
+
+    @override
+    def record(self, result: Result) -> bool:
+        """Never turn a private diagnostic or a substituted model's text into a post."""
+        key = result.identity
+        with self._write() as db:
+            saved = super().record(result)
+            if (
+                saved
+                and not result.answer()
+                and db.execute(
+                    """SELECT 1 FROM invocation WHERE call_id=? AND phase!='replaced'
+                       AND NOT (? AND EXISTS (SELECT 1 FROM progress p
+                         WHERE p.request_id=invocation.request_id AND destination='room'))""",
+                    (key.call, result.confirmed),
+                ).fetchone()
+            ):
+                self._alert(
+                    key.request, f"runner:{key.call}", "I couldn't verify the final answer."
+                )
+            return saved
+
     def _record_episode(self, report: Report, episode: str) -> None:
         event = f"{report.event}:{episode}"
         self._record(self._db, report.model_copy(update={"event": event}))
@@ -57,10 +95,19 @@ class Agenda(Work):
             _ = db.execute(
                 "INSERT INTO runner_alert(call_id) VALUES (?) ON CONFLICT DO NOTHING", (call,)
             )
-            (episode,) = TypeAdapter(tuple[str]).validate_python(
-                db.execute("SELECT episode FROM runner_alert WHERE call_id=?", (call,)).fetchone()
+            episode, request = TypeAdapter(tuple[str, str]).validate_python(
+                db.execute(
+                    """SELECT episode,request_id FROM runner_alert JOIN invocation USING(call_id)
+                       WHERE call_id=?""",
+                    (call,),
+                ).fetchone()
             )
             self._record_episode(report, episode)
+            self._alert(
+                request,
+                f"run:{episode}",
+                "I couldn't verify that this task is running normally.",
+            )
 
     def schedule(self, item: Alarm) -> bool:
         """Reject reuse of an externally supplied key for a different registration."""
@@ -322,6 +369,29 @@ class Agenda(Work):
     def monitor(self, now: int) -> None:
         """Age is only a reason to alert, never proof of receipt or execution."""
         with self._write() as db:
+            blocked = db.execute(
+                """SELECT request_id FROM pending JOIN work USING(session_id)
+                   JOIN policy USING(work_id) WHERE config->>'$.manual' IS NULL
+                   AND message IS NOT NULL AND NOT EXISTS (
+                     SELECT 1 FROM allowed_models m LEFT JOIN capacity c ON c.model=m.value
+                     WHERE m.work_id=work.work_id AND coalesce(c.available,1))
+                   AND NOT EXISTS (SELECT 1 FROM alarm a
+                     WHERE a.request_id=pending.request_id AND a.cause='capacity')"""
+            ).fetchall()
+            for (request,) in TypeAdapter(list[tuple[str]]).validate_python(blocked):
+                self._alert(request, "capacity", "Waiting for an available model.")
+            waiting = db.execute(
+                """SELECT r.request_id FROM executable r JOIN invocation i USING(session_id)
+                   WHERE NOT r.finished AND r.message IS NOT NULL AND r.request_id!=i.request_id
+                   AND i.phase='running' AND (i.call_id IN (SELECT call_id FROM runner_alert)
+                    OR i.call_id IN (SELECT call_id FROM opening WHERE failures=4)
+                    OR EXISTS (SELECT 1 FROM alarm a WHERE a.request_id=i.request_id
+                               AND a.cause='runner:'||i.call_id))
+                   AND NOT EXISTS (SELECT 1 FROM alarm a
+                     WHERE a.request_id=r.request_id AND a.cause='waiting')"""
+            ).fetchall()
+            for (request,) in TypeAdapter(list[tuple[str]]).validate_python(waiting):
+                self._alert(request, "waiting", "An earlier task is holding up this request.")
             rows = db.execute(
                 """SELECT DISTINCT work_id,b.batch_id,b.request_id FROM publication b
                    JOIN part p USING(batch_id) JOIN sendable USING(batch_id)
@@ -342,6 +412,21 @@ class Agenda(Work):
                         content=f"{request}/{batch}: not delivered",
                     ),
                 )
+                self._delivery_alert(batch)
+
+    def _delivery_alert(self, batch: str) -> None:
+        rows = self._db.execute(
+            """SELECT request_id,cause FROM delivery_cause c WHERE batch_id=?
+               AND NOT EXISTS (SELECT 1 FROM alarm a
+                 WHERE a.request_id=c.request_id AND a.cause=c.cause)""",
+            (batch,),
+        ).fetchall()
+        for request, cause in TypeAdapter(list[tuple[str, str]]).validate_python(rows):
+            self._alert(
+                request,
+                cause,
+                "Delivery was delayed or rejected. The message may already have arrived.",
+            )
 
     def reserve(self, ticket: Ticket) -> bool:
         """A ticket is globally single-use, including while the original work is still running."""

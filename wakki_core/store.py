@@ -42,7 +42,7 @@ from .inspection import Check, Inspector
 from .state import Scan
 from .work import Policy
 
-_VERSION: Final = 25
+_VERSION: Final = 26
 _FOLDER_VERSION: Final = 14
 _WORKSPACE_VERSION: Final = 15
 _INPUT_VERSION: Final = 16
@@ -574,10 +574,15 @@ class Store(Agenda):
                 (f"fault:{key}", f"{key}: {kind} — check processing status"),
             )
             if hold and key.startswith("post:"):
-                _ = db.execute(
-                    "UPDATE part SET held=1 WHERE part_id=? AND posted IS NULL",
-                    (key.removeprefix("post:"),),
-                )
+                self._hold_post(key.removeprefix("post:"))
+
+    def _hold_post(self, part: str) -> None:
+        held = self._db.execute(
+            "UPDATE part SET held=1 WHERE part_id=? AND posted IS NULL RETURNING batch_id",
+            (part,),
+        ).fetchall()
+        for (batch,) in _STRINGS.validate_python(held):
+            self._delivery_alert(batch)
 
     def edit_target(self, part: PartId) -> tuple[str, str, WorkId]:
         """Only a directly receipted part can be edited."""
@@ -783,6 +788,12 @@ class Store(Agenda):
                     ),
                     row[1],
                 )
+                if not db.execute("SELECT 1 FROM runner_alert WHERE call_id=?", (call,)).fetchone():
+                    self._alert(
+                        key.request,
+                        f"start:{row[1]}",
+                        "I couldn't start this task. I'll retry every minute.",
+                    )
 
     def resume_opening(self, call: CallId) -> bool:
         """One manual retry budget, only after the unsent attempt budget was exhausted."""
@@ -964,10 +975,13 @@ class Store(Agenda):
         rows = self._db.execute(
             """WITH queue AS (
                    SELECT p.rowid AS ordinal, p.part_id, i.request_id,
-                          row_number() OVER (PARTITION BY i.session_id ORDER BY p.rowid) AS place
+                          row_number() OVER (PARTITION BY i.session_id,
+                            CASE WHEN a.batch_id IS NOT NULL THEN i.request_id END
+                            ORDER BY p.rowid) AS place
                    FROM part p JOIN route i USING(batch_id) JOIN sendable USING(batch_id)
                    JOIN runnable r ON i.request_id=r.request_id
-                   JOIN pending_batch USING(batch_id) WHERE p.posted IS NULL
+                   JOIN pending_batch USING(batch_id) LEFT JOIN alert_batch a USING(batch_id)
+                   WHERE p.posted IS NULL
                )
                SELECT letter,part_id,position,body,issued,work_id,files,batch_id,inspect FROM queue
                JOIN part USING(part_id) JOIN request USING(request_id) JOIN work USING(session_id)
@@ -1202,10 +1216,7 @@ class Store(Agenda):
         except RefusedError:
             notice = Report(work=work, event=f"refused:{post.part}", content=f"Rejected: {where}")
             with self._write() as db:
-                _ = db.execute(
-                    "UPDATE part SET held=1 WHERE part_id=? AND posted IS NULL",
-                    (post.part,),
-                )
+                self._hold_post(post.part)
                 self._record(db, notice)
             return True
         except ReadDeferredError as exc:

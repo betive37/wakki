@@ -17,6 +17,7 @@ from wakki_core.board import Card, snapshot
 from wakki_core.domain import (
     Address,
     Answer,
+    DeferredError,
     Job,
     Letter,
     Post,
@@ -27,6 +28,7 @@ from wakki_core.domain import (
     options,
 )
 from wakki_core.remote import Ticket
+from wakki_core.reporting import Progress
 from wakki_core.simulation import manual_ledger as ledger
 from wakki_core.simulation import peer
 from wakki_core.state import Room
@@ -265,6 +267,77 @@ def test_undelivered_alert_once(tmp_path: Path) -> None:
         assert hub.deliver(RoomPeer()) == 1
 
 
+class Delayed(RoomPeer):
+    @override
+    def send(self, post: Post) -> Receipt:
+        raise DeferredError(120, limited=True)
+
+
+class LostWarning(RoomPeer):
+    @override
+    def send(self, post: Post) -> Receipt:
+        _ = super().send(post)
+        raise TimeoutError
+
+
+@pytest.mark.parametrize(("rejected", "lost", "reverse"), list(product((False, True), repeat=3)))
+def test_warning_is_not_blocked_or_recursive(
+    tmp_path: Path, *, rejected: bool, lost: bool, reverse: bool
+) -> None:
+    path = tmp_path / "ledger"
+    now = int(time())
+    with ledger(path) as hub:
+        src = original(DUE)
+        _ = hub.receive(src)
+        job = hub.claim("single")
+        assert job is not None
+        assert hub.answer(Answer(identity=job.identity, parts=("private answer",)))
+        if reverse:
+            hub.monitor(now + 40)
+        assert hub.deliver(Refused() if rejected else Delayed()) == int(rejected)
+        if not reverse and not rejected:
+            assert hub.fire(now) == 0
+        hub.monitor(now + 40)
+        assert hub.fire(now + 40) == 1
+        sink = LostWarning() if lost else Refused()
+        assert hub.deliver(sink) == 1
+        assert len(sink.sent) == int(lost)
+        for receipt in sink.sent:
+            assert receipt.post.source == src.source
+            assert receipt.post.body == (
+                "Delivery was delayed or rejected. The message may already have arrived."
+            )
+    with ledger(path) as hub:
+        hub.monitor(now + 100)
+        assert hub.fire(now + 100) == 0
+        assert hub.deliver(sink) == 0
+        assert list(hub.inbox())
+
+
+@pytest.mark.parametrize(("reports", "requests"), list(product((0, 1, 3), (1, 2))))
+def test_one_delay_per_request(tmp_path: Path, reports: int, requests: int) -> None:
+    with ledger(tmp_path / "ledger") as hub:
+        for i in range(requests):
+            _ = hub.receive(original(DUE + i))
+            job = hub.claim("single")
+            assert job is not None
+            for n in range(reports):
+                item = Progress(call=job.identity.call, event=str(n), content="progress")
+                _ = hub.progress(item, handler="work")
+            assert hub.answer(Answer(identity=job.identity, parts=("final",)))
+        assert hub.deliver(Delayed()) == 0
+        now = int(time()) + 45
+        hub.monitor(now)
+        hub.monitor(now)
+        assert hub.fire(now) == requests
+        sink = RoomPeer()
+        assert hub.deliver(sink) == requests
+        assert hub.deliver(sink) == 0
+        sources = [r.post.source for r in sink.sent]
+        for i in range(requests):
+            assert sources.count(original(DUE + i).source) == 1
+
+
 def _schema(db: sqlite3.Connection, folder: Path, version: int) -> None:
     package = Path(__file__).parents[1] / "wakki_core"
     db.create_function("initial_policy", 0, lambda: '{"manual":true}')
@@ -273,6 +346,28 @@ def _schema(db: sqlite3.Connection, folder: Path, version: int) -> None:
     db.create_function("bound_input", 1, str)
     for script in ("schema.sql", *(f"v{i}.sql" for i in range(2, version + 1))):
         _ = db.executescript((package / script).read_text(encoding="utf-8"))
+
+
+def test_v25_pending_reply_and_reminder(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    with closing(sqlite3.connect(path)) as db, db:
+        _schema(db, tmp_path, 25)
+        old = Store(db)
+        _ = old.receive(original(DUE))
+        job = old.claim("single")
+        assert job
+        assert old.answer(Answer(identity=job.identity, parts=("기존 답",)))
+        assert old.schedule(schedule(job))
+    with ledger(path) as hub:
+        sink = RoomPeer()
+        assert hub.fire(DUE) == 1
+        assert hub.deliver(sink) == 1
+        assert hub.deliver(sink) == 1
+        assert [r.post.body for r in sink.sent] == ["기존 답", "기한"]
+    [backup] = tmp_path.glob("ledger.*.v25")
+    with closing(sqlite3.connect(backup)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (25,)
+        assert db.execute("SELECT posted FROM part").fetchall() == [(None,)]
 
 
 def test_replay_private_events_from_v20(tmp_path: Path) -> None:
@@ -524,6 +619,15 @@ def test_runner_alert_episodes(tmp_path: Path) -> None:
             expected = ["first", "again"] if different or reopen else ["first"]
             assert [r.content for r in hub.inbox()] == expected
             assert len(list(hub.private_pending())) == int(different or reopen)
+            assert hub.fire(DUE) == 1 + int(reopen)
+            sink = RoomPeer()
+            while hub.deliver(sink):
+                continue
+            assert len(sink.sent) == 1 + int(reopen)
+            assert all(
+                r.post.body == "I couldn't verify that this task is running normally."
+                for r in sink.sent
+            )
 
 
 def test_opening_alert_rearms_after_resume(tmp_path: Path) -> None:

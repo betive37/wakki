@@ -123,6 +123,16 @@ require the default `work` handler. Use an OMP runner with RPC host tools
 (`set_host_tools`). The `wakki` tool is scoped to the current owner message
 and grants no shell or file access.
 
+### When a request stalls
+
+wakki replies in the original room if it cannot verify a run or its final
+answer, four starts fail, an earlier failure blocks a new request, no allowed
+model is available, or a post is rejected or remains unconfirmed after 30 seconds.
+Progress and the final answer share one delivery warning per request.
+An unconfirmed post may already have arrived.
+An alert can pass a delayed reply. It carries no private log text and cannot
+trigger another alert. If Discord is unavailable, check `alerts` locally.
+
 ### Files
 
 wakki downloads up to four files from your message, up to 8 MiB each and

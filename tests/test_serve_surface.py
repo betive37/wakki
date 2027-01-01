@@ -448,12 +448,23 @@ class Harness:
         self.proof[11] += "; continuations=1"
         self.proof[15] += "; final side=green"
         self.proof[3] = "reserved → dispatched → answered, follow-up=1"
-        self.peer.ambiguous = False
-        echo = self.peer.net.messages[UNKNOWN][0]
-        await self.peer.emit(self.ws, "MESSAGE_CREATE", {**echo, "guild_id": GUILD})
-        _ = await self.until(lambda v: any(p[1] == key and p[3] for p in v.parts))
-        assert len(self.peer.net.messages[UNKNOWN]) == 2
+        await self.confirm_unknown(view, key)
         self.proof[12] += "; reconciled=1"
+
+    async def confirm_unknown(self, view: View, key: str) -> None:
+        self.peer.ambiguous = False
+        history = self.peer.net.messages[UNKNOWN]
+        [echo] = [m for m in history if m.get("nonce") == key[:24]]
+        assert echo["content"] == "private-test-result"
+        await self.peer.emit(self.ws, "MESSAGE_CREATE", {**echo, "guild_id": GUILD})
+        _ = await self.until(lambda v: any(p[1] == key and p[3] == echo["id"] for p in v.parts))
+        [batch] = [p[2] for p in view.parts if p[1] == key]
+        late = f"undelivered:{batch}" in str(await self.ask("alerts"))
+        if late:
+            _ = await self.until(lambda _: len(history) >= 3)
+        warning = "Delivery was delayed or rejected. The message may already have arrived."
+        assert [m["content"] for m in history].count(warning) == int(late)
+        assert len(history) == 2 + int(late)
 
     async def cross(self) -> None:
         view = await self.view()

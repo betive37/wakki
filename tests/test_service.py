@@ -251,7 +251,7 @@ def test_one_operator_resumption_with_private_receipt(
                     note="lead only",
                 )
             )
-            assert hub.fire(124) == 1
+            assert hub.fire(124) == 2
             pending = list(hub.private_pending())
             assert len(pending) == 2
             number, body = pending[0]
@@ -268,6 +268,10 @@ def test_one_operator_resumption_with_private_receipt(
                 "SELECT body->>'$.content' FROM mailbox WHERE number=?", (number,)
             ).fetchone() == ("Earlier wording",)
             assert not list(gate.receiver.history())
+            assert hub.deliver(gate.receiver) == 1
+            [failure] = gate.receiver.history()
+            assert failure.post.source == job.letter.source
+            assert failure.post.body == "I couldn't verify the final answer."
             for _ in range(2):
                 service.command(["resume", str(tmp_path / "wakki.toml"), job.identity.call])
             with Network().client() as client:
@@ -280,7 +284,10 @@ def test_one_operator_resumption_with_private_receipt(
             assert follow.identity.request == job.identity.request
             assert follow.identity.call != job.identity.call
             assert hub.deliver(gate.receiver) == 1
-            assert len(list(gate.receiver.history())) == 1
+            assert [r.post.body for r in gate.receiver.history()] == [
+                failure.post.body,
+                "private-test-result",
+            ]
 
     asyncio.run(recover())
 
