@@ -385,8 +385,7 @@ class Agenda(Work):
                    WHERE NOT r.finished AND r.message IS NOT NULL AND r.request_id!=i.request_id
                    AND i.phase='running' AND (i.call_id IN (SELECT call_id FROM runner_alert)
                     OR i.call_id IN (SELECT call_id FROM opening WHERE failures=4)
-                    OR EXISTS (SELECT 1 FROM alarm a WHERE a.request_id=i.request_id
-                               AND a.cause='runner:'||i.call_id))
+                    OR i.call_id IN (SELECT call_id FROM outcome))
                    AND NOT EXISTS (SELECT 1 FROM alarm a
                      WHERE a.request_id=r.request_id AND a.cause='waiting')"""
             ).fetchall()

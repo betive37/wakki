@@ -80,6 +80,10 @@ class Network:
         _, room, *tail = path.split("/")
         if room not in self.messages:
             return httpx2.Response(404)
+        if (request.method == "POST" and tail == ["typing"]) or (
+            request.method == "PUT" and "reactions" in tail and tail[-1] == "@me"
+        ):
+            return httpx2.Response(204)
         if not tail:
             if request.method == "PATCH":
                 self.archived = False

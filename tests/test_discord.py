@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
+from itertools import product
 from pathlib import Path
 from threading import Event, Thread, current_thread
 from typing import Final
@@ -139,6 +140,88 @@ def test_cancellation_between_send_and_receipt_never_resends(tmp_path: Path) -> 
         net.messages[ROOT] = [row(ROOT, REF)]
         assert hub.deliver(sender) == 0
         assert len(net.sent) == 1
+
+
+def test_stop_authority_and_order(tmp_path: Path) -> None:
+    rules = {
+        " !stop ": True,
+        "!멈춰": True,
+        "  StOp.!!\n": True,
+        " 멈춰! ": True,
+        "stop?": False,
+        "잠깐 멈춰": False,
+        "멈춰 줘": False,
+        "don't stop": False,
+        "stop": True,
+        "멈춰": True,
+    }
+    for i, (body, file, reverse) in enumerate(product(rules, (0, 1), (0, 1))):
+        net = Network()
+        path = tmp_path / str(i)
+        command = row(ROOT, str(FIRST + 1), body)
+        if file:
+            command["attachments"] = [{"id": "789"}]
+        net.messages[ROOT].insert(0, command)
+        if reverse:
+            net.messages[ROOT].reverse()
+        with manual_ledger(path) as hub, net.client() as client:
+            intake = Intake(hub, Channels(client, ACCESS, BOT), after="0")
+            intake.recover()
+        with manual_ledger(path) as hub, net.client() as client:
+            intake = Intake(hub, Channels(client, ACCESS, BOT), after="0")
+            intake.recover()
+            intake.event("MESSAGE_CREATE", json.dumps({**command, "guild_id": GUILD}))
+            if rules[body] and not file:
+                assert hub.claim("test") is None
+                assert hub.fire(1) == 1
+                intake.pump()
+                assert len(net.sent) == 1
+                assert "멈춤을 요청" in str(net.sent[0]["content"])
+            else:
+                job = hub.claim("test")
+                assert job
+                assert job.letter.source.message == REF
+                assert hub.answer(Answer(identity=job.identity, parts=("first",)))
+                follow = hub.claim("test")
+                assert follow
+                assert follow.letter.content == body
+            assert any(r.method == "PUT" and "/reactions/" in r.url.path for r in net.requests)
+
+
+@pytest.mark.parametrize("state", ["waiting", "before", "issued", "posted", "absent"])
+def test_stop_reply_and_post_boundary(tmp_path: Path, state: str) -> None:
+    net = Network()
+    with net.client() as client, manual_ledger(tmp_path / "ledger") as hub:
+        api = Channels(client, ACCESS, BOT)
+        intake = Intake(hub, api, after="0")
+        intake.recover()
+        job = hub.claim("test")
+        assert job
+        second = str(FIRST + 1)
+        intake.event("MESSAGE_CREATE", json.dumps({**row(ROOT, second), "guild_id": GUILD}))
+        if state not in ("waiting", "absent"):
+            assert hub.answer(Answer(identity=job.identity, parts=("first",)))
+        if state in ("issued", "posted"):
+            net.lose = state == "issued"
+            net.history_status = 403
+            intake.pump()
+            net.lose = False
+            net.history_status = 200
+        ref = {"waiting": second, "absent": "777"}.get(state, REF)
+        command = dict(row(ROOT, str(FIRST + 2), "멈춰"), guild_id=GUILD, type=19)
+        command["message_reference"] = {"message_id": ref}
+        intake.event("MESSAGE_CREATE", json.dumps(command))
+        intake.event("MESSAGE_CREATE", json.dumps(command))
+        assert hub.fire(1) == 1
+        intake.pump()
+        intake.pump()
+        texts = [str(p["content"]) for p in net.sent]
+        assert texts.count("first") == int(state in ("posted", "issued"))
+        assert ("멈출 일이 없습니다." in texts) == (state in ("posted", "absent"))
+        assert len(texts) == 1 + texts.count("first")
+        if state in ("waiting", "absent"):
+            assert hub.answer(Answer(identity=job.identity, parts=("ok",)))
+        assert (hub.claim("test") is None) == (state == "waiting")
 
 
 def test_recovery_deadline_persists_and_failure_warns_once(

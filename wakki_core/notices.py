@@ -15,9 +15,9 @@ def accept(db: sqlite3.Connection, number: str, raw: str) -> str:
         raise ValueError(number)
     rows = db.execute(
         """SELECT w.session_id,w.space,w.room,w.conversation,r.message,i.call_id
-           FROM work w JOIN request r USING(session_id)
+           FROM work w JOIN wake_origin r USING(session_id)
            LEFT JOIN invocation i ON i.session_id=w.session_id AND i.phase='running'
-           WHERE w.work_id=? AND w.service='discord' AND r.message IS NOT NULL
+           WHERE w.work_id=? AND w.service='discord' AND r.alive
              AND w.session_id NOT IN (SELECT session_id FROM unavailable_work)
            ORDER BY length(r.message) DESC,r.message DESC LIMIT 1""",
         (notice.target,),
@@ -70,10 +70,8 @@ def forward_blocked(db: sqlite3.Connection) -> None:
            SELECT 'forward:'||r.request_id,
                   json_object('target',w.work_id,'items',r.letter->'$.items')
            FROM request r CROSS JOIN work w USING(session_id)
-           JOIN unavailable_work USING(session_id)
-           WHERE r.finished=0 AND r.message IS NULL
-           AND NOT EXISTS (SELECT 1 FROM dispatch d JOIN invocation i USING(call_id)
-                           WHERE i.request_id=r.request_id)
+           JOIN blocked_notice USING(request_id)
+           WHERE true
            ON CONFLICT DO NOTHING"""
     )
     if changed.rowcount:

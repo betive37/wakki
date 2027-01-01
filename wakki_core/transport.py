@@ -135,6 +135,17 @@ class Channels:
             reason = "HTTP deadline"
             raise httpx2.ReadTimeout(reason) from exc
 
+    def signal(self, room: str, message: str | None = None) -> None:
+        """Best effort only: no public send or retry on a failed indicator."""
+        try:
+            if message:
+                path = f"channels/{room}/messages/{message}/reactions/%F0%9F%91%80/@me"
+                _ = self.request("PUT", path, limit=2)
+            else:
+                _ = self.request("POST", f"channels/{room}/typing", limit=2)
+        except httpx2.TransportError:
+            return
+
     def get(self, path: str, **params: str) -> bytes:
         """Do not confuse a read failure with an empty history."""
         try:

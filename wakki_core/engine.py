@@ -21,6 +21,7 @@ from .effects import PausedError, suspend
 from .protocol import Conversation, ProtocolError, ToolCall, Usage, Workspace, command, prompt
 from .reporting import Handler, Lead
 from .store import OutsideRootsError, Store
+from .transport import Channels
 from .work import Availability, ProfileError, Result, exited, same_session
 
 if TYPE_CHECKING:
@@ -41,6 +42,7 @@ class _Live:
     aborting: bool = False
     deferred: bool = False
     paused: bool = False
+    typing_due: float = 0
 
     def write(self, data: bytes) -> None:
         stream = self.process.stdin
@@ -309,9 +311,26 @@ class Engine:
         await self.recover()
         await self.refresh()
 
+    def indicate(self, api: Channels) -> None:
+        """Only our live children can refresh Discord's ten-second typing indicator."""
+        now = monotonic()
+        for call, live in self._live.items():
+            if live.typing_due <= now and not (live.aborting or live.result or live.deferred):
+                live.typing_due = now + 8
+                room = live.rpc.job.payload.source.room
+                _ = self.hub.effects.submit(
+                    f"typing:{room}", partial(self._typing, api, call, room)
+                )
+
+    def _typing(self, api: Channels, call: CallId, room: str) -> None:
+        self.hub.effects.guard(lambda: call in self._live and not self._live[call].aborting)
+        api.signal(room)
+
     def cancel_stopped(self) -> None:
         """An abort acknowledgement is not process exit."""
         for call in self.hub.cancelling():
+            if call in self._opening:
+                continue
             live = self._live.get(call)
             if live is not None:
                 if not live.aborting:

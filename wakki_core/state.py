@@ -322,7 +322,7 @@ class State:
                 ).rowcount
             )
 
-    def revise(self, letter: Letter) -> bool:
+    def revise(self, letter: Letter, *, prioritize: bool = True) -> bool:
         """Replace queued content only. Running work keeps its original input snapshot."""
         key = letter.source
         with self._write() as db:
@@ -351,7 +351,8 @@ class State:
                     "UPDATE request SET letter=? WHERE request_id=?",
                     (letter.model_dump_json(), request),
                 )
-                notices.prioritize(db, request)
+                if prioritize:
+                    notices.prioritize(db, request)
             else:
                 _ = db.execute(
                     """INSERT INTO changed VALUES (?,?) ON CONFLICT(request_id)

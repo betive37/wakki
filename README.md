@@ -99,6 +99,17 @@ wakki serve wakki.toml < token.txt
 
 **4. Say something in the channel.** When you get an answer, you are set.
 
+wakki reacts to incoming messages and shows typing while the runner works.
+Allow **Add Reactions** for the receipt indicator. Neither indicator is
+required for delivery or proof that the job finished.
+
+Send `stop`, `멈춰`, `!stop` or `!멈춰` on its own to stop the current
+request in this room. Reply to a particular message to target a queued
+request instead. The two plain commands ignore case, surrounding whitespace
+and trailing periods or exclamation marks. Sentences and messages with files
+are not stop commands. A send already in flight may still arrive. Editing
+a stop command after it has taken effect does not undo it.
+
 <details>
 <summary><b>See what it is up to</b></summary>
 

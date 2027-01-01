@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .domain import Address, Letter, Quotation
 
 EPOCH_MS = 1420070400000
+_REPLY = 19
 Snowflake = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,19}$")]
 
 
@@ -61,6 +62,15 @@ class Message(_Fields):
     message_snapshots: tuple[_Snapshot, ...] = ()
     webhook_id: Snowflake | None = None
 
+    @property
+    def reply(self) -> str:
+        """An unresolved reply must not silently address the entire room."""
+        if self.message_reference:
+            return self.message_reference.message_id or "unknown"
+        if self.referenced_message:
+            return self.referenced_message.id or "unknown"
+        return "unknown" if self.type == _REPLY or self.message_snapshots else ""
+
 
 class Created(_Fields):
     """One gateway dispatch, including the original message, not its sequence as ID."""
@@ -80,7 +90,7 @@ class Access(_Fields):
     def accept(self, message: Message, *, parent: str | None = None) -> Letter | None:
         """Filter by sender and route, never by words in the message."""
         if (
-            message.type not in (0, 19)
+            message.type not in (0, _REPLY)
             or message.author.bot
             or message.webhook_id is not None
             or message.author.id != self.owner

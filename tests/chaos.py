@@ -243,20 +243,23 @@ class Scenario(Harness):
         alarms: Counter[str] = Counter()
         wrong: list[tuple[str, str]] = []
         visible = None
+        view = await self.status(lambda _: True)
+        calls = {c[5] for c in view.calls}
+        auxiliary = {p[3] for p in view.parts if p[2] not in calls}
         for room, history in self.peer.net.messages.items():
             for item in history:
                 msg = Message.model_validate(item)
                 if msg.author["id"] != BOT:
                     continue
                 ref = str((msg.message_reference or {}).get("message_id"))
-                replies[ref] += 1
+                if msg.id not in auxiliary:
+                    replies[ref] += 1
                 if (room, ref) not in self.inputs and (room, ref) != (ROOT, REF):
                     wrong.append((room, msg.id))
                 if room == ROOT and msg.id == message:
                     visible = msg.content
                 if room == ROOT and msg.content.startswith("alarm"):
                     alarms[msg.content] += 1
-        view = await self.status(lambda _: True)
         errors = {
             "missing": sorted(expected - replies.keys()),
             "duplicates": [u for u, count in replies.items() if u != REF and count > 1],
@@ -281,8 +284,8 @@ class Scenario(Harness):
 
 
 def posted(view: View) -> set[str]:
-    requests = {p[0] for p in view.parts if p[3]}
-    return {c[4] for c in view.calls if c[4] and c[0] in requests}
+    answers = {p[2] for p in view.parts if p[3]}
+    return {c[4] for c in view.calls if c[4] and c[5] in answers}
 
 
 async def main(case: str) -> None:

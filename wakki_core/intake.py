@@ -329,7 +329,7 @@ class Intake:
             last = int(channel.last_message_id or 0)
             for raw in self.hub.staged(scan):
                 item = Message.model_validate_json(raw)
-                self._save(item, room)
+                self._save(item, room, live=True)
                 last = max(last, int(item.id))
             known = last and (
                 self.hub.covered(scan.room, str(last)) or last <= progress.walk.newest
@@ -358,7 +358,7 @@ class Intake:
                 raise
             raise DiscordError(0)
 
-    def _save(self, item: Message, room: str) -> None:
+    def _save(self, item: Message, room: str, *, live: bool = False) -> None:
         if item.channel_id != room or item.guild_id not in (None, self.api.access.guild):
             raise DiscordError(0)
         ref = item.message_reference
@@ -371,7 +371,11 @@ class Intake:
         full = item.model_copy(update={"guild_id": self.api.access.guild})
         letter = self.api.access.accept(full, parent=self._parents.get(room))
         if letter is not None:
-            self.hub.accept_owner(letter, self._parents.get(room))
+            self.hub.accept_owner(letter, self._parents.get(room), reply=item.reply)
+            if live:
+                _ = self.hub.effects.submit(
+                    f"seen:{item.id}", partial(self.api.signal, room, item.id)
+                )
 
     def _refresh(self, key: Address, epoch: int) -> bool:
         """Report whether the read still describes the latest known revision."""
@@ -401,7 +405,7 @@ class Intake:
         letter = self.api.access.accept(full, parent=self._parents.get(key.room))
         initial = self.hub.initial(self._room(key.room), self._after)
         if letter is not None and int(item.id) > int(initial):
-            self.hub.accept_owner(letter, self._parents.get(key.room), edit=True)
+            self.hub.accept_owner(letter, self._parents.get(key.room), edit=True, reply=item.reply)
         return True
 
     def _click(self, raw: str) -> None:
@@ -483,13 +487,13 @@ class Intake:
                 if known and not self._offline:
                     # Keep the same gap and cursor. A live original in a verified
                     # channel needs a recheck, not another history walk.
-                    self._save(item, room)
+                    self._save(item, room, live=True)
                 else:
                     progress.reopen()
             if not self._offline:
                 self._schedule(room)
         elif known or item.author.id == self.api.bot:
-            self._save(item, room)
+            self._save(item, room, live=True)
 
     def mark_gap(self) -> None:
         """An invalid dispatch means unproven coverage, not a reason to terminate the service."""

@@ -92,6 +92,25 @@ def test_lead_instead_of_wake(tmp_path: Path, *, close: bool) -> None:
         assert sum("!folder" in body for _, body in reports) == 4
 
 
+def test_command_does_not_reopen_stopped_task(tmp_path: Path) -> None:
+    path = tmp_path / "ledger"
+    with manual_ledger(path) as hub:
+        key = hub.work_for(hub.receive(letter()))
+        job = hub.claim("model")
+        assert job
+        assert notify(hub, "before", key) == "work"
+        body = {"attachments": (), "context": (), "content": "stpo"}
+        original = letter(1).model_copy(update=body)
+        hub.accept_owner(original, None)
+        hub.accept_owner(original.model_copy(update={"content": "stop"}), None, edit=True)
+        assert list(hub.cancelling()) == [job.identity.call]
+        assert hub.stopped(job.identity.call)
+    with manual_ledger(path) as hub:
+        assert notify(hub, "after", key) == "lead"
+        assert hub.claim("model") is None
+        assert sum("!folder" in body for _, body in hub.private_pending()) == 2
+
+
 def test_input_origin_is_exclusive(tmp_path: Path) -> None:
     path = tmp_path / "ledger"
     with manual_ledger(path) as hub:

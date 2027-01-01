@@ -287,9 +287,10 @@ async def test_fixed_model_never_substitutes(
         assert hub.deliver(receiver) == 0
 
 
+@pytest.mark.parametrize("command", [False, True])
 @pytest.mark.anyio
 async def test_stop_and_planned_restart_cap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, command: bool
 ) -> None:
     monkeypatch.setenv("PEER_BEHAVIOR", "wait")
     with ledger(tmp_path / "ledger") as hub:
@@ -303,7 +304,13 @@ async def test_stop_and_planned_restart_cap(
         assert await engine.drain(0) == (job.identity.call,)
         [card] = TypeAdapter(list[Card]).validate_json(snapshot(tmp_path / "ledger"))
         assert card.live
-        hub.stop(job.letter.source)
+        if command:
+            body = {"content": "멈춰", "attachments": (), "context": ()}
+            stop = letter(2).model_copy(update=body)
+            hub.accept_owner(stop, None)
+        else:
+            hub.stop(job.letter.source)
+        assert list(hub.cancelling()) == [job.identity.call]
         assert hub.claim() is None
         await complete(engine)
         monkeypatch.setenv("PEER_BEHAVIOR", "success")

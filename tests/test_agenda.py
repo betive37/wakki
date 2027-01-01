@@ -17,6 +17,7 @@ from wakki_core.board import Card, snapshot
 from wakki_core.domain import (
     Address,
     Answer,
+    CallId,
     DeferredError,
     Job,
     Letter,
@@ -348,14 +349,24 @@ def _schema(db: sqlite3.Connection, folder: Path, version: int) -> None:
         _ = db.executescript((package / script).read_text(encoding="utf-8"))
 
 
+def _old_job(db: sqlite3.Connection, old: Store) -> Job:
+    request = old.receive(original(DUE))
+    _ = db.execute(
+        """INSERT INTO invocation SELECT 'old',request_id,session_id,'single','running'
+           FROM pending WHERE request_id=?""",
+        (request,),
+    )
+    job = old.job(CallId("old"))
+    assert job
+    return job
+
+
 def test_v25_pending_reply_and_reminder(tmp_path: Path) -> None:
     path = tmp_path / "ledger"
     with closing(sqlite3.connect(path)) as db, db:
         _schema(db, tmp_path, 25)
         old = Store(db)
-        _ = old.receive(original(DUE))
-        job = old.claim("single")
-        assert job
+        job = _old_job(db, old)
         assert old.answer(Answer(identity=job.identity, parts=("기존 답",)))
         assert old.schedule(schedule(job))
     with ledger(path) as hub:
@@ -553,9 +564,7 @@ def test_upgrade_open_episodes_from_v23(tmp_path: Path) -> None:
     with closing(sqlite3.connect(path)) as db, db:
         _schema(db, tmp_path, 23)
         previous = Store(db)
-        _ = previous.receive(original(DUE))
-        job = previous.claim("single")
-        assert job is not None
+        job = _old_job(db, previous)
         key = job.identity
         _ = db.execute("INSERT INTO runner_alert VALUES (?)", (key.call,))
         _ = db.execute("INSERT INTO opening VALUES (?,4,300)", (key.call,))

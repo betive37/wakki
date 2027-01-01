@@ -42,7 +42,7 @@ from .inspection import Check, Inspector
 from .state import Scan
 from .work import Policy
 
-_VERSION: Final = 26
+_VERSION: Final = 27
 _FOLDER_VERSION: Final = 14
 _WORKSPACE_VERSION: Final = 15
 _INPUT_VERSION: Final = 16
@@ -115,6 +115,13 @@ def _directive(letter: Letter) -> tuple[Path | None, Letter]:
     if command != "!folder":
         return None, letter
     return Path(argument.strip()), letter.model_copy(update={"content": body})
+
+
+def _stop_command(letter: Letter) -> bool:
+    text = letter.content.strip().lower()
+    return not letter.attachments and (
+        text in ("!stop", "!멈춰") or text.rstrip(".!") in ("stop", "멈춰")
+    )
 
 
 def _body(letter: Letter) -> str | None:
@@ -320,8 +327,8 @@ class Store(Agenda):
                 "SELECT 1 FROM work WHERE room=? AND folder IS NOT NULL", (room,)
             ).fetchone():
                 held = db.execute(
-                    """SELECT request_id,letter FROM standing JOIN folder_hold USING(request_id)
-                       WHERE room=? AND alive""",
+                    """SELECT request_id,letter FROM folder_source
+                       JOIN folder_hold USING(request_id) WHERE room=?""",
                     (room,),
                 ).fetchall()
                 corrections: dict[str, str] = {}
@@ -454,7 +461,7 @@ class Store(Agenda):
         rows = _HELD.validate_python(
             self._db.execute(
                 """SELECT r.request_id,r.letter,coalesce(w.parent,w.room)
-                   FROM runnable r JOIN work w USING(session_id)
+                   FROM folder_source r JOIN work w USING(session_id)
                    JOIN boundary b ON (b.service,b.space,b.room)=(r.service,r.space,r.room)
                    WHERE r.room=? AND b.started IS NULL AND w.folder IS NULL
                    ORDER BY length(r.message),r.message""",
@@ -543,8 +550,71 @@ class Store(Agenda):
             super().finish(scan, cursor)
             if scan.room.service == "discord":
                 self._resolve_folder(scan.room.room)
+                self._resolve_stops(scan.room.room)
 
-    def accept_owner(self, letter: Letter, parent: str | None, *, edit: bool = False) -> None:
+    def _resolve_stops(self, room: str) -> None:
+        commands = self._db.execute(
+            """SELECT request_id,letter,stop_ref FROM runnable
+               WHERE room=? AND stop_ref IS NOT NULL AND finished=0
+               ORDER BY length(message),message""",
+            (room,),
+        ).fetchall()
+        for request, raw, reply in _HELD.validate_python(commands):
+            ref = reply
+            key = Letter.model_validate_json(raw).source
+            _ = self._db.execute(
+                """UPDATE invocation SET phase='replaced' WHERE request_id=? AND phase='running'
+                   AND call_id NOT IN (SELECT call_id FROM dispatch)""",
+                (request,),
+            )
+            candidates = self._db.execute(
+                """SELECT r.letter,w.folder FROM wake_origin r JOIN work w USING(session_id)
+                   LEFT JOIN invocation i ON i.request_id=r.request_id AND i.phase='running'
+                   WHERE r.session_id=(SELECT session_id FROM request WHERE request_id=?)
+                   AND r.alive AND r.checked AND (length(r.message),r.message)<(length(?2),?2)
+                   AND (?3!='' OR NOT EXISTS (SELECT 1 FROM invocation live
+                        WHERE live.session_id=r.session_id AND live.phase='running'
+                        AND live.request_id!=r.request_id))
+                   AND (?3='' OR r.message=?3 OR EXISTS (
+                     SELECT 1 FROM publication p JOIN part USING(batch_id)
+                     WHERE p.request_id=r.request_id AND posted=?3))
+                   AND (NOT r.finished OR EXISTS (
+                     SELECT 1 FROM publication p JOIN pending_batch USING(batch_id)
+                     WHERE p.request_id=r.request_id AND call_id IS NOT NULL))
+                   ORDER BY i.call_id IS NULL,r.finished DESC,length(r.message),r.message""",
+                (request, key.message, ref),
+            ).fetchall()
+            note = "멈출 일이 없습니다."
+            targets = TypeAdapter(list[tuple[str, str | None]]).validate_python(candidates)
+            for source, folder in targets:
+                letter = Letter.model_validate_json(source)
+                if folder is None:
+                    choice, body = _directive(letter)
+                    if choice is not None and _body(body) is None:
+                        continue
+                self.stop(letter.source)
+                ref = letter.source.message
+                note = "멈춤을 요청했습니다. 이미 보낸 답은 도착할 수 있습니다."
+                break
+            if (
+                not ref
+                and self._db.execute(
+                    """SELECT 1 FROM invocation JOIN request USING(request_id,session_id)
+                       WHERE phase='running' AND message IS NULL AND session_id=(
+                         SELECT session_id FROM request WHERE request_id=?)""",
+                    (request,),
+                ).fetchone()
+            ):
+                note = "외부 알림 작업은 이 명령으로 멈출 수 없습니다."
+            self._alert(request, "stop", note)
+            _ = self._db.execute(
+                "UPDATE request SET finished=1,stop_ref=? WHERE request_id=?", (ref, request)
+            )
+            _ = self._db.execute("INSERT INTO folder_input VALUES (?,NULL)", (request,))
+
+    def accept_owner(
+        self, letter: Letter, parent: str | None, *, edit: bool = False, reply: str = ""
+    ) -> None:
         """Save the authenticated original before evaluating its own first line."""
         key = letter.source
         address = (key.service, key.space, key.room, key.message)
@@ -554,8 +624,30 @@ class Store(Agenda):
                 address,
             ).fetchone():
                 return
-            if not edit or not self.revise(letter):
-                _ = self.receive(letter, parent=parent, unassigned=True)
+            existing = TypeAdapter(tuple[str, str] | None).validate_python(
+                db.execute(
+                    """SELECT request_id,letter FROM request
+                       WHERE (service,space,room,message)=(?,?,?,?)""",
+                    address,
+                ).fetchone()
+            )
+            if existing:
+                if not edit or not self.revise(letter, prioritize=not _stop_command(letter)):
+                    return
+                request, raw = existing
+                old = Letter.model_validate_json(raw)
+                if (old.content, old.attachments) == (letter.content, letter.attachments):
+                    return
+            else:
+                request = self.receive(letter, parent=parent, unassigned=True)
+            ref = reply if _stop_command(letter) else None
+            changed = db.execute(
+                """UPDATE request SET stop_ref=? WHERE request_id=? AND finished=0
+                   AND letter=? AND stop_ref IS NOT ?""",
+                (ref, request, letter.model_dump_json(), ref),
+            ).rowcount
+            if changed and ref is not None:
+                self._resolve_stops(key.room)
             self._resolve_folder(key.room)
 
     def gate_warning(self) -> None:
@@ -694,8 +786,9 @@ class Store(Agenda):
                    WHERE service=? AND space=? AND room=? AND conversation=?""",
                 (request, letter.model_dump_json(), *route),
             )
-            notices.prioritize(db, request)
-            self._announce_missing(self.work_for(request))
+            if not unassigned or not _stop_command(letter):
+                notices.prioritize(db, request)
+                self._announce_missing(self.work_for(request))
             return request
 
     def job(self, call: CallId) -> Job | None:

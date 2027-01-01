@@ -242,6 +242,8 @@ class Session:
         self.operator.draining = gate.requested() or self.stopping.is_set() or hub.effects.closing
         hub.effects.collect()
         engine.cancel_stopped()
+        if self.online and not self.operator.draining:
+            engine.indicate(self.api)
         if self.online and monotonic() >= self.retry_at:
             intake.retry()
             self.retry_at = monotonic() + 1
