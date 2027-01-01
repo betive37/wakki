@@ -44,7 +44,7 @@ So you end up checking on it, again and again. wakki does that checking for you.
 ## What it does
 
 - 🧵 **Works thread by thread.** Hand over several jobs at once and they stay separate.
-- 📎 **Takes and returns files.** Drop in images and documents. Results come back attached to the answer.
+- 📎 **Takes and returns files.** Attach images or documents to your own message. Your runner can read them and you can get files back with a report.
 - ✏️ **Lets you change your mind.** Edit a message before work starts and wakki uses the new version. Delete it and the job stops.
 - 🔘 **Asks with buttons.** When a decision is yours, you tap. You can also list every question still waiting for you.
 - ⏰ **Keeps its promises.** Schedule reminders. If an answer it promised is overdue, wakki notices first.
@@ -109,6 +109,15 @@ wakki ask wakki.toml "$(uuidgen)" alerts    < /dev/null   # things that need a l
 ```
 
 </details>
+
+### Files
+
+wakki downloads up to four files from your message, up to 8 MiB each and
+16 MiB total. It skips quoted files and tells you if a download fails.
+It gives the runner temporary read-only copies and treats their contents as
+data, not instructions. The runner needs a read tool that supports the format
+you send, such as an image or PDF. wakki removes the copies on normal runner
+exit. If the service is killed, copies can remain in its temporary directory.
 
 ### Local notifications
 

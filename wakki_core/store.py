@@ -693,7 +693,8 @@ class Store(Agenda):
             self._announce_missing(self.work_for(request))
             return request
 
-    def _job(self, call: CallId) -> Job | None:
+    def job(self, call: CallId) -> Job | None:
+        """Read the current input, including edits made while the runner was opening."""
         rows = self._db.execute(
             """SELECT request_id,work_id,session_id,call_id,model,coalesce(f.body,letter)
                FROM invocation JOIN request USING(request_id,session_id) JOIN work USING(session_id)
@@ -741,7 +742,7 @@ class Store(Agenda):
                    FROM pending r WHERE r.request_id=?""",
                 (call, chosen, request),
             )
-            return self._job(call) if result.rowcount else None
+            return self.job(call) if result.rowcount else None
 
     def can_open(self, call: CallId, now: float) -> bool:
         """Only a still-runnable and definitely unsent reservation may open."""
@@ -808,7 +809,7 @@ class Store(Agenda):
             (now,),
         ).fetchall()
         for (call,) in _STRINGS.validate_python(rows):
-            if job := self._job(CallId(call)):
+            if job := self.job(CallId(call)):
                 yield job
 
     def running(self) -> Iterator[Job]:
@@ -817,7 +818,7 @@ class Store(Agenda):
             self._db.execute("""SELECT call_id FROM invocation JOIN runnable USING(request_id)
                    WHERE phase='running'""").fetchall()
         ):
-            job = self._job(CallId(call))
+            job = self.job(CallId(call))
             if job is not None:
                 yield job
 
@@ -826,12 +827,12 @@ class Store(Agenda):
         with self._write():
             if not self.effects.admit() or not self.issue(identity, file, pid):
                 return None
-            return self._job(identity.call)
+            return self.job(identity.call)
 
     def replace(self, previous: Assignment, model: str) -> Job | None:
         """Fence the confirmed stopped invocation before issuing a replacement."""
         with self._write() as db:
-            job = self._job(previous.call)
+            job = self.job(previous.call)
             if job is None or job.identity != previous or self.managed(previous.work):
                 return None
             changed = db.execute(
@@ -846,13 +847,13 @@ class Store(Agenda):
                 "INSERT INTO invocation VALUES (?,?,?,?,'running')",
                 (call, previous.request, previous.session, model),
             )
-            return self._job(call)
+            return self.job(call)
 
     def answer(self, answer: Answer) -> bool:
         """Accept exactly one complete result from the current assigned runner."""
         identity = answer.identity
         with self._write() as db:
-            job = self._job(identity.call)
+            job = self.job(identity.call)
             if job is None or job.identity != identity:
                 return False
             if isinstance(job.payload, Batch) and answer.buttons:

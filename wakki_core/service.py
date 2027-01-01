@@ -313,6 +313,7 @@ class Session:
         hub.bind_folders(self.settings.folder_roots, self.settings.room_folders)
         hub.bind_profiles(self.profiles)
         hub.effects.serving = True
+        engine.client = self.client
         engine.retiring = partial(self.operator.retiring, gate, hub)
 
         hub.effects.connected = partial(self._admit, gate)

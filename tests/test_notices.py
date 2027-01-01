@@ -11,7 +11,7 @@ from pydantic import TypeAdapter
 
 from wakki_core import notices
 from wakki_core.domain import Answer, Batch, Notice
-from wakki_core.protocol import prompt
+from wakki_core.protocol import Workspace, prompt
 from wakki_core.simulation import manual_ledger
 from wakki_core.state import Room
 from wakki_core.store import Store
@@ -64,7 +64,7 @@ def test_next_turn_matrix(tmp_path: Path) -> None:
                 assert isinstance(job.payload, Batch)
                 assert [item.number for item in job.payload.items] == expected
                 wire = TypeAdapter(dict[str, str]).validate_json(
-                    prompt(job, None, path, hub.working_directory(key), shared=False)
+                    prompt(job, None, path, Workspace(hub.working_directory(key), shared=False))
                 )
                 data = TypeAdapter(dict[str, str]).validate_json(wire["message"])
                 assert "!folder" not in data["instruction"]

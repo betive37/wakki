@@ -137,6 +137,7 @@ async def test_disconnect_continues_only_once(
             "call",
             "previous",
             "instruction",
+            "authority",
             "workspaceInfo",
             "replyLanguage",
         }

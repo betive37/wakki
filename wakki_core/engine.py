@@ -4,23 +4,27 @@ import asyncio
 import os
 from asyncio.subprocess import DEVNULL, PIPE, Process
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext, suppress
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, ExitStack, nullcontext, suppress
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from time import monotonic, time
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from uuid import UUID
 
 import anyio
 from pydantic import ValidationError
 
-from .domain import Assignment, CallId, Job, Report
+from . import inbound
+from .domain import Assignment, CallId, Job, Letter, Report
 from .effects import PausedError, suspend
-from .protocol import Conversation, ProtocolError, Usage, command, prompt
+from .protocol import Conversation, ProtocolError, Usage, Workspace, command, prompt
 from .reporting import Lead
 from .store import OutsideRootsError, Store
 from .work import Availability, ProfileError, Result, exited, same_session
+
+if TYPE_CHECKING:
+    import httpx2
 
 _GRACE: Final = 120
 
@@ -32,6 +36,7 @@ class _Live:
     reader: asyncio.Task[bytes | None]
     startup_deadline: float
     cwd: Path
+    resources: ExitStack = field(default_factory=ExitStack)
     result: Result | None = None
     aborting: bool = False
     deferred: bool = False
@@ -66,6 +71,7 @@ class Engine:
     ) -> None:
         """Only the ledger writer consumes process events."""
         self.hub: Final = hub
+        self.client: httpx2.AsyncClient | None = None
         self.retiring: Callable[[Assignment], AbstractContextManager[None]] = lambda _: (
             nullcontext()
         )
@@ -356,6 +362,42 @@ class Engine:
         else:
             self._settle(result)
 
+    def _dispatch(self, live: _Live, file: Path) -> None:
+        key = live.rpc.job.identity
+        files = None
+        sent = False
+        try:
+            if (
+                self.client
+                and (snapshot := self.hub.job(key.call))
+                and isinstance(snapshot.payload, Letter)
+                and snapshot.payload.attachments
+            ):
+                live.startup_deadline = monotonic() + 30
+                try:
+                    files = inbound.fetch(self.client, snapshot, live.resources)
+                except inbound.DeletedError:
+                    self.hub.stop(snapshot.letter.source)
+                    return
+                if self._live.get(key.call) is not live or self.hub.job(key.call) != snapshot:
+                    return
+            job = self.hub.dispatch_job(key, file, live.process.pid)
+            if not job:
+                return
+            if files:
+                inbound.notify(self.hub, job, files)
+            previous = self.hub.continuation(key.request)
+            shared = self.hub.shared_folder(key.work)
+            manifest = files.model_dump_json() if files else ""
+            live.write(prompt(job, previous, file, Workspace(live.cwd, shared, manifest)))
+            sent = True
+        except BrokenPipeError:
+            self._warn(live.rpc.job, "response", "Could not verify the runner response")
+        finally:
+            if not sent:
+                live.close()
+                live.deferred = self.hub.issued(key.call) is None
+
     def _handle(self, live: _Live, raw: bytes) -> None:
         key = live.rpc.job.identity
         if live.aborting or live.result:
@@ -368,13 +410,9 @@ class Engine:
             elif isinstance(event, bytes):
                 live.write(event)
             elif isinstance(event, Path):
-                if current := self.hub.dispatch_job(key, event, live.process.pid):
-                    previous = self.hub.continuation(key.request)
-                    shared = self.hub.shared_folder(key.work)
-                    live.write(prompt(current, previous, event, live.cwd, shared=shared))
-                else:
-                    live.deferred = True
-                    live.close()
+                _ = self.hub.effects.submit(
+                    f"dispatch:{key.call}", partial(self._dispatch, live, event)
+                )
             elif isinstance(event, Result):
                 self.hub.capture(event)
                 if event.settled:
@@ -412,6 +450,7 @@ class Engine:
             if line is None:
                 del self._live[call]
                 live.close()
+                live.resources.close()
                 await self._finish(live)
             else:
                 self._handle(live, line)
